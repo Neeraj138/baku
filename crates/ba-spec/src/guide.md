@@ -7,12 +7,12 @@ Model
   Open a .blend once. Edit the live scene with
   bpy-identical JavaScript in script.run (D = bpy.data, C = bpy.context; no Python), save,
   render, look at the images. Never reopen a source .blend twice.
-  A round is one script.run. Put the edit in code and the repeatable tail in post:
+  A round is one script.run. For a milestone copy and preview, use post:
   {root:"//",code:"D.objects.get('Hero').location=[1,0,0]",
    post:{save:"//take01.blend",preview:{reference:"//target.png"},
          log:{path:"takes.jsonl",entry:{round:1,rationale:"shift right"}}}}
   // is the open .blend's directory. save writes a fresh copy without switching files.
-  Use a new name each round (take02.blend); existing output paths are refused.
+  Choose a fresh path; existing outputs are refused. Use snapshots for routine rollback.
   preview uses render.frame; with save, it defaults to a sibling PNG at scene settings and
   attaches the current view up to 512 px. Use attach:"full" for render | reference | difference.
   Optional log appends a JSON object with the output paths under root after all steps succeed.
@@ -49,27 +49,27 @@ Sessions
   Save first: temporary checkpoints expire. Close only your own sessions.
 
 The loop
-  open   session.open {path} | session.reset {width, height, fps}; references from before
-         session.open are stale (RNA_REMOVED)
-  read   scene.inspect (cameras with optics and matrix_world when parented, lights, world,
-         view_settings; type_filter, name_prefix, limit, include_bounds narrow it);
-         scene.object_inspect {name} for one object
-  frame  camera.project {objects, occlusion: true}: pixel bboxes, coverage, cropping, what
-         occludes and the camera's optics, no render (mirrors are not traced); camera.fit computes a framing.
-         Matching a target's camera: camera.fit {points} places it from picked 2D-3D pairs, then
-         camera.fit {reference: target, render} sharpens one already close; its rms_px says whether
-         the solve converged, not whether the view matches.
-         A point: world_to_camera_view(scene, cam, co) from 'bpy_extras.object_utils', as bpy.
-         Aim: cam.rotation_euler = Vector(point).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
-  edit   script.run; snapshot.save before a risky edit, snapshot.diff, snapshot.restore {name}
-         or {steps: -1}
-  save   session.save {path}
-  look   render.contact_sheet {path}: labelled grid of the shots, cameras or sampled frames
-         (cells.json says which; tile_width / tile_height; gutter = gap px);
-         {images: ['target.png', 'round3.png']} tiles plain files side by side, labelled by name
-  still  render.frame {path, preset: scene, reference?}, never downscaled; stats.mean_luma,
-         stats.clipped_pct and reference's luma_mean are the numeric lighting check
-  clip   render.sequence {out_dir, frame_start, frame_end, encode_mp4: "clip.mp4"} (a path)
+  1. Reuse first: ba extension list --query "<task>", asset libraries, Blender Cloth
+     (bake.physics {kind:"CLOTH"}) and ba fluid presets. Never hand-build complex anatomy,
+     footwear, tailored garments or fluids with JS vertex math.
+  2. Open once: session.open {path} or session.reset {width,height,fps}. Old references go stale.
+     Read once: scene.inspect (type_filter, name_prefix, limit, include_bounds) or
+     scene.object_inspect {name}. Before Cycles, aim for a <1 s check on key objects:
+     camera.project {objects,exact:true,occlusion:true} for coverage, cropping and occluders;
+     scene.overlaps {objects,exact:true} for intersections; render.frame with preset:"wireframe"
+     or "workbench". Fix defects first. camera.fit computes framing. For a reference, use
+     camera.fit {points} then camera.fit {reference:target,render}; check the image, not just rms_px.
+     Aim: cam.rotation_euler = Vector(point).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
+  3. Keep Psychoscript ES modules as source. Use snapshot.save before risky edits, snapshot.diff
+     and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
+     (session.save {path}) so retakes only need changed shots or frame ranges.
+  4. Review Hero, Macro Close-Up, Side Silhouette and Ground Contact in one render.contact_sheet
+     {path,cols:2,preset:"workbench"}. With four cameras and no camera-bound markers, it tiles
+     all four at the current frame (label_position:"above" by default). Fix defects before rendering.
+     For disk grids use {path,images:["target.png","round3.png"]} instead of PIL; inspect cells.json.
+  5. Submit render.sequence {out_dir,frame_start,frame_end,background:true}, then job.wait {job_id}.
+     After success use ba edit conform for PNG shots, holds and WAV trim/fade/pad. Save changes,
+     then session.shutdown to free GPU memory.
 
 Trusting edits
   A silent no-op fails at write time: RNA_LINKED (linked socket or data), RNA_DRIVEN, RNA_RANGE
@@ -153,7 +153,9 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   ctrl['k'] = v     tags the owner for drivers
   foreach_get/_set  typed or plain arrays: vertices, UVs, shape keys, Image.pixels, keyframe_points
   bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
-                    ba describe bulk.<name>
+                    mesh_upload takes Float32Array positions, Int32Array face_vertices and face_sizes.
+                    Optional: Int32Array material_indices per face, Float32Array uvs per corner,
+                    Float32Array linear RGBA colors (color_domain:"CORNER" or "POINT"). ba describe bulk.<name>
   bl_ops.warnings() the warnings a bl_ops JavaScript operator just reported (a mesh with no
                     UV map, a skipped file), read after the call, which bpy.ops has no report
                     list to reach. They also reach the run's result.warnings, as a
@@ -165,7 +167,8 @@ Errors, jobs, config
   corrected call or the accepted values: apply it. Retry only if retryable. A script error is
   three lines: file:line:col, message, hint.
   background: true on any command but job.* returns a job_id (refused inside script.run);
-  job.wait blocks, never sleep or poll. A job holds its session: work in another named one.
+  job.wait {job_id} blocks until done. Check success before assembly; never poll files/processes.
+  A job holds its session: work in another named one.
   Without a GPU Cycles runs on the CPU and EEVEE/Workbench are refused (session.info says why);
   renders queue for a GPU slot, first come first served, with no deadline (session.ping and
   job.status show gpu_queue). Only cancelling ends a wait or a command: job.cancel, the client
@@ -176,10 +179,11 @@ Errors, jobs, config
   waiting for a GPU is not counted.
   config.set takes each key as a param ({log_level: 'debug'}): this session only; persist: true
   writes the config file, which every running daemon reads.
-  Use session.shutdown when done.
+  ba gpu status shows shared render and fluid admission. Use ba gpu run -- PROGRAM ARGS...
+  for external GPU work only; never wrap a Baku render or solve. Use session.shutdown when done.
 
 extensions
-  Search installed extensions before building from scratch; reuse matches.
+  Search installed extensions first; use matching operations instead of loose scripts.
   Query: ba_describe {topic:"extensions", query:"<terms> [tag:x] [cap:x] [id:x]"}.
   Returns top 3 ready-to-use cards (<=512B/card, <=2 KiB reply) with inline usage,
   ext:<32hex> selector, import, entrypoint, minimal example and effects.
@@ -190,7 +194,18 @@ extensions
   CLI: ba extension install <dir|archive>, list --query <q> --limit 3, verify, remove <id>.
 
 edit
-  ba edit: native multi-shot cut projects (project.json), no ffmpeg. Takes are rendered
+  Use ba edit instead of ffmpeg for PNG cuts, holds and WAV trim/fade/mux. In a new project:
+  ba edit conform --project reel --args '{"clips":[{"images":"frames/*.png","hold_frames":12},{"still":"card.png","duration":24}],"audio":{"path":"track.wav","trim_start":0,"trim_end":18.12,"fade_out_ms":25,"pad_to_video":true}}'
+  Project-relative paths, matching raster (default 1920x1080, 24/1), 48 kHz WAV, trims in seconds.
+  images: directory/glob sorted by last number then name, or ordered paths (repeats OK).
+  range:[1,121] requires 1..120 once each; frames_per_image:2 plays twos; hold_frames adds
+  repeats of the last image. Top-level hold_until_audio_end extends picture to cover the WAV.
+  conform builds and verifies; repeat with --rev N for changed inputs. See ba edit help conform.
+  ba edit build --project reel reuses pinned inputs and unchanged GOPs; then verify and sheet.
+  Movies need Linux x64 or a matching BAKU_EDIT_LIB_DIR. For verified render reuse, set the same
+  absolute BAKU_FRAME_STORE before daemon and editor start. Keep frames.json for kind:"sequence".
+  For a project cut, use take.add with source {kind:"png",images:["a.png","b.png"]} and
+  available:[0,2] (one slot per image). Other takes are rendered
   sequences, .blend scenes or title/end cards (source kind "card"); clips cut, slip, roll and
   beat-cut; 48 kHz stereo stems mix with gain, fades and ducking; grade and mastering.
   build publishes verified masters (faststart MP4, H.264 or HEVC with 48 kHz AAC); verify
@@ -198,6 +213,7 @@ edit
   ba edit init --project reel --rate 24/1 --size 1920x1080, then ba edit apply --project reel
   --rev N --id KEY --ops '[...]' (atomic, replayed by id), then ba edit build --project reel.
   ba edit help <op> prints one operation's example. MCP: ba mcp --edit DIR adds the edit tool.
+  Its build action accepts args.conform with the same cut object.
 
 farm
   ba worker pools other machines for render.sequence frames and missing contact-sheet tiles.
@@ -208,6 +224,7 @@ farm
   Pack external assets; stills, previews and bakes stay local.
 
 physics
+  Start with ba fluid presets or ba.fluid.presets() instead of a custom harness.
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
   standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.
   Psychoscript: ba.fluid.solve(cfg), ba.fluid.presets(). CLI, no Blender: ba fluid solve|bench|presets.
@@ -230,7 +247,7 @@ CLI
 await ba.session.open({path: '/path/to/shot.blend'});
 D.objects.get('Hero').location = [1, 0, 0];
 await ba.session.save({path: '/path/to/shot.blend'});
-return await ba.render.frame({path: '/path/to/r1.png', preset: 'scene'});
+return await ba.render.frame({path: '/path/to/r1.png', preset: 'workbench'});
 
 END
 const run = await tools.shell({
