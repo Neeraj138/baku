@@ -393,8 +393,8 @@ pub fn activate_cycles_device(
 /// `scene.cycles.device` is set.
 ///
 /// The type is a preference, not scene data, so it is resolved once and left in place. The
-/// scene's `scene.cycles.device` is never written: as in Blender it is CPU in a fresh scene and
-/// whatever a .blend or a script sets, so a scene renders on the card only when it asks for GPU
+/// scene choice is separate (see `session::init_scene_device`): a scene renders on the card
+/// only when it asks for GPU
 /// (a GPU session's Cycles render that runs on the CPU for that reason says so in its warnings).
 pub fn init_cycles_device(eng: &BlenderEngine, config: &ba_protocol::BaConfig) {
     if !eng.gpu_enabled() {
@@ -2682,8 +2682,11 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "camera": camera_name,
         "camera_source": camera_source,
         "stats": stats,
-        "warnings": cpu_warning.into_iter().collect::<Vec<_>>(),
+        "warnings": cpu_warning.iter().collect::<Vec<_>>(),
     });
+    if let Some(reason) = cpu_warning {
+        result["device_fallback_reason"] = json!(reason);
+    }
     if let Some(picture) = picture {
         result["preview"] = picture;
     }
@@ -3121,6 +3124,7 @@ pub fn handle_contact_sheet(
         }
     }
     if let Some(warning) = cpu_warning {
+        result["device_fallback_reason"] = json!(warning);
         warnings.push(warning);
     }
     if !warnings.is_empty() {
@@ -4525,13 +4529,14 @@ fn render_device_report(
         return (state.compute_type, None);
     }
     // An ordinary CPU scene in a CPU session, with no device request, is intentional.
-    if !card && requested.is_none() && state.scene_device == "CPU" {
+    let gpu_session = eng.gpu_enabled() || crate::render_executor::enabled();
+    if !gpu_session && requested.is_none() && state.scene_device == "CPU" {
         return ("CPU".into(), None);
     }
-    let reason = if state.scene_device == "CPU" {
-        "scene.cycles.device is 'CPU' (Blender's default); pass device GPU to request a GPU for one call"
-    } else if !eng.gpu_enabled() {
+    let reason = if !gpu_session {
         "GPU rendering is disabled in this session"
+    } else if state.scene_device == "CPU" {
+        "scene.cycles.device is 'CPU'; pass device GPU to request a GPU for one call"
     } else if state.compute_type == "NONE" {
         "no Cycles GPU backend is active"
     } else {
@@ -4682,7 +4687,7 @@ pub fn handle_sequence(
         _ => None,
     };
     let (device, cpu_warning) = render_device_report(eng, &engine_name, params["device"].as_str());
-    warnings.extend(cpu_warning);
+    warnings.extend(cpu_warning.iter().cloned());
     let scale = |v: i32| (i64::from(v) * i64::from(resolution[2]) / 100).max(1) as u32;
     let crop = rna_bool(eng, "scene.render.use_border") == Some(true)
         && rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
@@ -4941,6 +4946,9 @@ pub fn handle_sequence(
         "video_path": video_path,
         "warnings": warnings,
     });
+    if let Some(reason) = cpu_warning {
+        result["device_fallback_reason"] = json!(reason);
+    }
     result["frame_reuse"] = json!({"enabled":cache_off.is_none(), "reason":cache_off});
     #[cfg(feature = "farm")]
     if let Some(reason) = farm_report.ineligibility {
@@ -4962,6 +4970,7 @@ fn dispatch(
     local: crate::HandlerFn,
 ) -> Result<Value, CommandError> {
     use crate::render_executor::{self, Operation};
+    let _render = super::gpu::render_clock(Instant::now());
     #[cfg(feature = "farm")]
     let _demand = if ctx.config.farm {
         ba_supervisor::farm::foreground().ok()
