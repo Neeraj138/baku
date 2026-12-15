@@ -35,6 +35,94 @@ fn field(mesh: R, name: &str, kind: &str, values: &mut [f32]) -> Result<(), Stri
         .put(if kind == "FLOAT" { "value" } else { "vector" }, values)
 }
 
+fn has_attribute(mesh: R, name: &str) -> Result<bool, String> {
+    Ok(mesh.ptr("attributes")?.named(name)?.is_some())
+}
+
+fn upload_scalars(
+    data: R,
+    scalars: Vec<(&'static str, Vec<f32>)>,
+    mixed: bool,
+    foam: bool,
+) -> Result<(), String> {
+    let mut columns = BTreeMap::new();
+    for (name, values) in scalars {
+        columns.entry(name).or_insert(values);
+    }
+    let is_channel = |name: &str| {
+        matches!(
+            name,
+            "mix_color_r"
+                | "mix_color_g"
+                | "mix_color_b"
+                | "mix_absorption_r"
+                | "mix_absorption_g"
+                | "mix_absorption_b"
+        )
+    };
+    for (name, values) in columns.iter_mut() {
+        let key = *name;
+        if is_channel(key) {
+            continue;
+        }
+        if !mixed && key.starts_with("mix_") {
+            continue;
+        }
+        if !foam && matches!(key, "foam_density" | "foam_edge" | "foam_age") {
+            continue;
+        }
+        if has_attribute(data, key)? {
+            continue;
+        }
+        field(data, key, "FLOAT", values)?;
+    }
+    if mixed {
+        for (target, channels) in [
+            ("mix_color", ["mix_color_r", "mix_color_g", "mix_color_b"]),
+            (
+                "mix_absorption",
+                ["mix_absorption_r", "mix_absorption_g", "mix_absorption_b"],
+            ),
+        ] {
+            let mut present = 0;
+            for channel in channels {
+                if columns.contains_key(channel) {
+                    present += 1;
+                }
+            }
+            if present == 0 || has_attribute(data, target)? {
+                continue;
+            }
+            if present != 3 {
+                return Err(format!("incomplete scalar channels for '{target}'"));
+            }
+            let red = columns.get(channels[0]).unwrap();
+            let green = columns.get(channels[1]).unwrap();
+            let blue = columns.get(channels[2]).unwrap();
+            if red.len() != green.len() || red.len() != blue.len() {
+                return Err(format!("mismatched scalar channel lengths for '{target}'"));
+            }
+            let mut values = Vec::with_capacity(red.len() * 3);
+            for i in 0..red.len() {
+                values.extend_from_slice(&[red[i], green[i], blue[i]]);
+            }
+            field(data, target, "FLOAT_VECTOR", &mut values)?;
+        }
+    }
+    if foam {
+        for (source, alias) in [("foam_density", "foam"), ("foam_edge", "edge_foam")] {
+            if columns.contains_key(alias) || has_attribute(data, alias)? {
+                continue;
+            }
+            if let Some(values) = columns.get(source) {
+                let mut alias_values = values.clone();
+                field(data, alias, "FLOAT", &mut alias_values)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Cycles can sample these fields identically on a keyed mesh or a
 /// random-access cache seek. No dependency on an earlier Blender frame.
 /// The second backtrace crosses its reset while its weight is zero.
@@ -59,15 +147,20 @@ fn flow_fields(
     let t = (time / period).fract();
     let alpha = 0.5 + 0.5 * (std::f32::consts::TAU * t).cos();
     let mut ripple = Vec::with_capacity(count);
-    let mut foam = Vec::with_capacity(count);
+    let mut foam = if has_foam {
+        Vec::new()
+    } else {
+        Vec::with_capacity(count)
+    };
     let mut coords = Vec::with_capacity(count);
     for (i, &angle) in bending.iter().enumerate() {
         let speed = Vec3::from(mesh.velocities[i]).length();
         let bend = (3. * angle).clamp(0., 1.);
         let energy = (speed / (speed + 0.5)).clamp(0., 1.);
         ripple.push((0.035 + energy * (0.7 + 0.45 * bend)).min(1.));
-        let normal = mesh.normals[i];
-        foam.push((bend * energy * (normal[2] * 1.2 + 0.13)).clamp(0., 1.));
+        if !has_foam {
+            foam.push((bend * energy * (mesh.normals[i][2] * 1.2 + 0.13)).clamp(0., 1.));
+        }
     }
     for (name, phase) in [("flow_a", t), ("flow_b", (t + 0.5).fract())] {
         let dt = (phase - 0.5) * period;
@@ -93,7 +186,16 @@ fn upload(
     name: &str,
     mut surface: Surface,
     time: f32,
+    mixed: bool,
+    foam: bool,
+    skip_legacy: bool,
 ) -> Result<R, String> {
+    let has_foam = skip_legacy
+        || surface
+            .scalars
+            .iter()
+            .any(|(key, _)| *key == "foam" || *key == "foam_density");
+    let scalars = std::mem::take(&mut surface.scalars);
     let objects = R::data()?.ptr("objects")?;
     if let Some(ob) = objects.named(name)? {
         if ob.string("type")? != "MESH" || ob.string("mode")? != "OBJECT" {
@@ -123,12 +225,7 @@ fn upload(
     if !mesh.positions.is_empty() {
         let data = object.ptr("data")?;
         if !mesh.indices.is_empty() {
-            flow_fields(
-                data,
-                mesh,
-                time,
-                surface.scalars.iter().any(|(k, _)| *k == "foam"),
-            )?;
+            flow_fields(data, mesh, time, has_foam)?;
             field(
                 data,
                 "custom_normal",
@@ -142,9 +239,26 @@ fn upload(
             "FLOAT_VECTOR",
             mesh.velocities.as_flattened_mut(),
         )?;
-        for (key, mut values) in surface.scalars {
-            field(data, key, "FLOAT", &mut values)?;
+        // Preserve droplet volume while stretching fast airborne spray
+        // along the velocity vector. Foam and bubbles remain spherical.
+        if let (Some((_, radii)), Some((_, kinds))) = (
+            scalars.iter().find(|v| v.0 == "radius"),
+            scalars.iter().find(|v| v.0 == "kind"),
+        ) {
+            let mut axes = Vec::with_capacity(mesh.vertex_count());
+            for ((&r, &kind), &v) in radii.iter().zip(kinds).zip(&mesh.velocities) {
+                let speed = glam::Vec3::from(v).length();
+                let stretch = if kind == 0. {
+                    1. + ((speed - 0.9).max(0.) * 0.8).min(3.5)
+                } else {
+                    1.
+                };
+                let width = r / stretch.sqrt();
+                axes.push([width, width, r * stretch]);
+            }
+            field(data, "drop_axes", "FLOAT_VECTOR", axes.as_flattened_mut())?;
         }
+        upload_scalars(data, scalars, mixed, foam)?;
     }
     Ok(object)
 }
@@ -165,7 +279,18 @@ pub(super) fn last(
         } else {
             format!("{base}.{}", layer.name())
         };
-        let ob = upload(engine, &name, surface, seq.sample_time(seq.frame_end)).map_err(error)?;
+        let mixed = layer == Layer::Liquid && seq.mixed;
+        let foam = layer == Layer::Liquid && seq.foam.is_some();
+        let ob = upload(
+            engine,
+            &name,
+            surface,
+            seq.sample_time(seq.frame_end),
+            mixed,
+            foam,
+            layer == Layer::Liquid && !seq.legacy_foam(),
+        )
+        .map_err(error)?;
         materials.bind(ob, layer, Some(ob)).map_err(error)?;
         names.push(name);
     }
@@ -303,11 +428,16 @@ pub(super) fn keyed(
                 let ob = objects.make("new", &[Arg::Str(&name), Arg::Ptr(mesh)])?;
                 group.ptr("objects")?.exec("link", &[Arg::Ptr(ob)])?;
                 ob.custom(OWNER, Arg::Str(base))?;
+                let mixed = layer == Layer::Liquid && seq.mixed;
+                let foam = layer == Layer::Liquid && seq.foam.is_some();
                 upload(
                     engine,
                     &ob.string("name")?,
                     surface,
                     seq.sample_time(sample.frame),
+                    mixed,
+                    foam,
+                    layer == Layer::Liquid && !seq.legacy_foam(),
                 )?;
                 materials.bind(ob, layer, prior)?;
                 let after = sample
@@ -408,7 +538,18 @@ pub(super) fn load(
     let decoded = started.elapsed();
     let _handles = Handles::acquire().map_err(error)?;
     let mut materials = Materials::resolve(&seq, &materials).map_err(error)?;
-    let ob = upload(engine, &object, surface, seq.sample_time(frame)).map_err(error)?;
+    let mixed = layer == Layer::Liquid && seq.mixed;
+    let foam = layer == Layer::Liquid && seq.foam.is_some();
+    let ob = upload(
+        engine,
+        &object,
+        surface,
+        seq.sample_time(frame),
+        mixed,
+        foam,
+        layer == Layer::Liquid && !seq.legacy_foam(),
+    )
+    .map_err(error)?;
     materials.bind(ob, layer, Some(ob)).map_err(error)?;
     let elapsed = started.elapsed();
     Ok(json!({

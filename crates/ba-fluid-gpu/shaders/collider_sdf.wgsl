@@ -1,3 +1,5 @@
+override PHASES: bool = true;
+override AERATION: bool = true;
 // collider_sdf.wgsl
 // GPU narrow-band obstacle SDF + moving-collider velocity & wall-material ABI voxelization.
 //
@@ -320,6 +322,7 @@ struct Sim {
   extra: vec4<f32>,
   witness_min: vec4<f32>,
   witness_max: vec4<f32>,
+  foam_a: vec4<f32>, foam_b: vec4<f32>, densities: vec4<f32>,
 };
 struct Primary {
   pos_mass: vec4<f32>, vel_vol: vec4<f32>, c0_wet: vec4<f32>, c1_age: vec4<f32>, c2_flags: vec4<f32>,
@@ -491,7 +494,9 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) ->
     p += v * left;
   }
 
-  let margin = select(dx, radius, secondary);
+  // MAC cell centres are half a pitch from closed walls. A full-cell
+  // guard compressed resting phase layers on the first drift.
+  let margin = select(select(dx,0.5*dx,PHASES && sim.densities.x>0.0), radius, secondary);
   let lo = sim.domain_min_dx.xyz;
   let hi = sim.domain_max_inv_dx.xyz;
   let mask = sim.bounds_flags.x;
@@ -572,7 +577,7 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
       atomicMax(&counts[6], u32(length(state.vel) * 4096.0));
     }
   }
-  if (i < u32(sim.whitewater_cfg.w)) {
+  if (AERATION && i < u32(sim.whitewater_cfg.w)) {
     let w = spray[i];
     if (w.pos_life.w > 0.0) {
       let state = drift(w.pos_life.xyz, w.vel_kind.xyz, w.extra_meta.x, true);

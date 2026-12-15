@@ -1,3 +1,4 @@
+override PHASES: bool = true;
 // =============================================================================
 // liquid_p2g.wgsl (V3 — Centred Staggered MAC APIC P2G, Half-Voxel Wall Aligned)
 //
@@ -53,6 +54,14 @@ struct GpuSimParams {
   extra:              vec4<f32>,  // time_s, spray_radius_min_m, adhesion_yield_stress, secondary_lifetime_s
   witness_min: vec4<f32>,
   witness_max: vec4<f32>,
+  foam_a: vec4<f32>,
+  foam_b: vec4<f32>,
+  densities: vec4<f32>,
+  viscosities: vec4<f32>,
+  exponents: vec4<f32>,
+  yields: vec4<f32>,
+  tensions: vec4<f32>,
+  mixing: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
@@ -84,6 +93,7 @@ fn cell_is_solid(xc: i32, yc: i32, zc: i32, nx: i32, ny: i32, nz: i32) -> bool {
   if (xc < 0 || yc < 0 || zc < 0 || xc >= nx || yc >= ny || zc >= nz) {
     return true;
   }
+  if ((params.bounds_flags.x&256u)!=0u) {return false;}
   let ci = u32(xc) + u32(yc) * u32(nx) + u32(zc) * u32(nx) * u32(ny);
   if (ci >= arrayLength(&grid_obs_sdf)) {
     return true;
@@ -112,7 +122,7 @@ fn scatter_face(axis: u32, base: vec3<i32>, frac: vec3<f32>, velocity: f32,
     let o = vec3<u32>(k % 3u, (k / 3u) % 3u, k / 9u);
     let hi = base + vec3<i32>(o);
     let lo = hi - delta;
-    if (cell_is_solid(lo.x, lo.y, lo.z, n.x, n.y, n.z) &&
+    if ((params.bounds_flags.x&256u)==0u && cell_is_solid(lo.x, lo.y, lo.z, n.x, n.y, n.z) &&
         cell_is_solid(hi.x, hi.y, hi.z, n.x, n.y, n.z)) { continue; }
     let w = wx[o.x] * wy[o.y] * wz[o.z];
     sum += w;
@@ -161,6 +171,10 @@ fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
     return;
   }
 
+  if ((PHASES && params.densities.x > 0.0)) {
+    let j = material_offset(idx);
+    for (var k = 0u; k < 4u; k++) { atomicStore(&grid_fixed[j+k], 0); }
+  }
   let b = idx * 8u;
   atomicStore(&grid_fixed[b + 0u], 0);
   atomicStore(&grid_fixed[b + 1u], 0);
@@ -228,11 +242,21 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   let rest_rho = max(finite_or(params.fluid_phys.x, 1.0), 1.0e-6);
   let cell_vol = max(dx * dx * dx, 1.0e-15);
   let cell_rest_mass = max(rest_rho * cell_vol, 1.0e-12);
+  let fractions = composition(p.c1_age.w);
   let m_norm = pmass / cell_rest_mass;
   let v_norm = clamp(pvol / cell_vol, 0.0, 8.0);
 
   // Continuous grid coordinate relative to domain_min (cell 0 spans [0, 1]).
   let rel = (p.pos_mass.xyz - params.domain_min_dx.xyz) * inv_dx;
+
+  // Reserve exactly one marker per home cell. An invertible, changing
+  // integer permutation makes the winner independent of atomic arrival.
+  if ((PHASES && params.densities.x > 0.0) && any(params.mixing > vec4<f32>(0.0))) {
+    let q = min(vec3<u32>(rel),params.grid_dims.xyz-vec3<u32>(1u));
+    let tick = 31u*params.bounds_flags.z+(params.bounds_flags.y&65535u);
+    let key = ((pid ^ (tick*2654435769u)) & 0x3fffffffu)+1u;
+    atomicMax(&grid_fixed[material_offset(face_idx(q.x,q.y,q.z,fx_dim,fy_dim))],i32(key));
+  }
 
   // --- Cell-centered B-spline coordinates: cell (i) center is at i + 0.5 ---
   let dims_c = vec3<f32>(f32(nx), f32(ny), f32(nz));
@@ -295,7 +319,15 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
           let fi = face_idx(u32(xc), u32(yc), u32(zc), fx_dim, fy_dim);
           let b = fi * 8u;
           atomicAdd(&grid_fixed[b + 6u], i32(clamp(round(m_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
-          atomicAdd(&grid_fixed[b + 7u], i32(clamp(round(v_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
+          let vol = i32(clamp(round(v_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT));
+          atomicAdd(&grid_fixed[b + 7u], vol);
+          if ((PHASES && params.densities.x > 0.0) && vol > 0) {
+            let j = material_offset(fi);
+            let partial = vec3<i32>(round(fractions * f32(vol)));
+            if (partial.x > 0) { atomicAdd(&grid_fixed[j+1u], partial.x); }
+            if (partial.y > 0) { atomicAdd(&grid_fixed[j+2u], partial.y); }
+            if (partial.z > 0) { atomicAdd(&grid_fixed[j+3u], partial.z); }
+          }
         }
       }
     }
@@ -307,4 +339,17 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   scatter_face(0u, vec3<i32>(base_f.x, base_c.y, base_c.z), vec3<f32>(frac_f.x, frac_c.y, frac_c.z), vel.x, c0, m_norm, dx, ms);
   scatter_face(1u, vec3<i32>(base_c.x, base_f.y, base_c.z), vec3<f32>(frac_c.x, frac_f.y, frac_c.z), vel.y, c1, m_norm, dx, ms);
   scatter_face(2u, vec3<i32>(base_c.x, base_c.y, base_f.z), vec3<f32>(frac_c.x, frac_c.y, frac_f.z), vel.z, c2, m_norm, dx, ms);
+}
+
+// Optional tail of the fixed-point MAC buffer: pair election
+// and the three non-carrier partial volumes (carrier is the remainder).
+fn material_offset(fi: u32) -> u32 {
+  let d = params.grid_dims.xyz + vec3<u32>(1u);
+  return 8u * d.x * d.y * d.z + 4u * fi;
+}
+
+fn composition(age: f32) -> vec3<f32> {
+  if (age >= 0.0) { return vec3<f32>(0.0); }
+  let bits = bitcast<u32>(age) - 0x80800000u;
+  return vec3<f32>(vec3<u32>(bits, bits >> 10u, bits >> 20u) & vec3<u32>(1023u)) / 1023.0;
 }

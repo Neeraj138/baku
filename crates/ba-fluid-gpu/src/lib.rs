@@ -50,6 +50,8 @@ pub mod materials;
 pub mod mc_tables;
 pub mod mesher;
 mod overlap;
+mod phase;
+pub use phase::PhaseConfig;
 mod recipe;
 pub use recipe::LiquidRecipe;
 pub mod sequence;
@@ -94,7 +96,7 @@ pub mod shaders {
     pub type ShaderEntryPoints = (&'static str, &'static [&'static str]);
 
     /// Number of standalone WGSL shaders shipped with the crate.
-    pub const SHADER_COUNT: usize = 19;
+    pub const SHADER_COUNT: usize = 20;
 
     /// Conservative grid interior and surface marker resampling.
     pub const NARROW_BAND: &str = include_str!("../shaders/narrow_band.wgsl");
@@ -111,6 +113,7 @@ pub mod shaders {
     pub const LIQUID_G2P: &str = include_str!("../shaders/liquid_g2p.wgsl");
     /// Secondary spray/foam/bubble particle integration: `step_whitewater`.
     pub const WHITEWATER: &str = include_str!("../shaders/whitewater.wgsl");
+    pub const OPTICAL_SPLAT: &str = include_str!("../shaders/optical_splat.wgsl");
     /// Gas/smoke/fire emission, combustion, vorticity confinement and advection:
     /// `gas_emit_and_forces`, `gas_vorticity`, `gas_advect_forward`,
     /// `gas_advect_maccormack`.
@@ -159,6 +162,7 @@ pub mod shaders {
         ("pressure_solve", PRESSURE_SOLVE),
         ("liquid_g2p", LIQUID_G2P),
         ("whitewater", WHITEWATER),
+        ("optical_splat", OPTICAL_SPLAT),
         ("gas_advect", GAS_ADVECT),
         ("collider_sdf", COLLIDER_SDF),
         ("sparse_bricks", SPARSE_BRICKS),
@@ -196,7 +200,13 @@ pub mod shaders {
         ("liquid_p2g", &["clear_grid", "p2g_scatter"]),
         (
             "liquid_grid_update",
-            &["grid_normalize_and_forces", "grid_viscosity_rb"],
+            &[
+                "grid_normalize_and_forces",
+                "freeze_stress",
+                "freeze_faces",
+                "seed_head",
+                "grid_viscosity_rb",
+            ],
         ),
         (
             "pressure_solve",
@@ -210,8 +220,17 @@ pub mod shaders {
                 "solve_tiles",
             ],
         ),
-        ("liquid_g2p", &["g2p_advect"]),
-        ("whitewater", &["step_whitewater", "spawn_whitewater"]),
+        ("liquid_g2p", &["g2p_advect", "exchange_pairs"]),
+        (
+            "whitewater",
+            &[
+                "clear_clusters",
+                "deposit_clusters",
+                "step_whitewater",
+                "spawn_whitewater",
+            ],
+        ),
+        ("optical_splat", &["scatter", "gather"]),
         (
             "gas_advect",
             &[
@@ -256,6 +275,7 @@ pub mod shaders {
                 "splat_particles_sdf",
                 "finalize_sdf",
                 "smooth_sdf_narrow_band",
+                "smooth_page",
                 "volume_histogram",
                 "match_volume",
                 "apply_volume_and_solids",
@@ -430,6 +450,7 @@ pub fn list_presets_json() -> serde_json::Value {
             "meshing": value_or_null(&MeshingConfig::default()),
             "memory_budget": value_or_null(&MemoryBudgetConfig::default()),
             "whitewater": value_or_null(&WhitewaterConfig::default()),
+            "foam": value_or_null(&FoamConfig::default()),
         },
         "shaders": shader_names,
     })
@@ -461,7 +482,7 @@ mod tests {
 
     #[test]
     fn shader_table_is_complete() {
-        assert_eq!(shaders::SHADER_COUNT, 19);
+        assert_eq!(shaders::SHADER_COUNT, 20);
         assert_eq!(shaders::all_shaders().len(), shaders::SHADER_COUNT);
         assert_eq!(shaders::SHADER_ENTRY_POINTS.len(), shaders::SHADER_COUNT);
         for &(name, source) in shaders::all_shaders() {
@@ -484,7 +505,7 @@ mod tests {
     fn presets_json_is_complete() {
         let presets = list_presets_json();
         assert_eq!(presets["schema_version"].as_u64(), Some(1));
-        assert_eq!(presets["liquid_presets"].as_array().map(Vec::len), Some(9));
+        assert_eq!(presets["liquid_presets"].as_array().map(Vec::len), Some(10));
         assert_eq!(presets["gas_presets"].as_array().map(Vec::len), Some(5));
         assert_eq!(
             presets["adhesion_presets"].as_array().map(Vec::len),
