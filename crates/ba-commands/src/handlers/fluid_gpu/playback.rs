@@ -10,7 +10,7 @@ use crate::handlers::asset::{
     Handles,
     rna::{Arg, R},
 };
-use ba_fluid_gpu::sequence::{Layer, Sequence, Surface};
+use ba_fluid_gpu::sequence::{Layer, Sequence, Surface, droplet_axes};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::{BlenderEngine, rna};
 use serde_json::{Map, Value, json};
@@ -253,14 +253,8 @@ pub(crate) fn upload(
             let mut axes = Vec::with_capacity(mesh.vertex_count());
             for ((&r, &kind), &v) in radii.iter().zip(kinds).zip(&mesh.velocities) {
                 let speed = glam::Vec3::from(v).length();
-                let stretch = if kind == 0. {
-                    1. + ((speed - 0.9).max(0.) * 0.8).min(3.5)
-                } else {
-                    1.
-                };
-                let width = r / stretch.sqrt();
                 let cap = limits.map_or(f32::MAX, |v| v.1[axes.len()]);
-                axes.push([width, width, (r * stretch).min(cap)]);
+                axes.push(droplet_axes(r, kind, speed, cap));
             }
             field(data, "drop_axes", "FLOAT_VECTOR", axes.as_flattened_mut())?;
         }
