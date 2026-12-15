@@ -284,3 +284,35 @@ Each daemon model opens fresh daemons per trial in the trial's own runtime direc
 Filled in as the suite lands; see the list at the end of this file.
 
 - Each `render.sequence` frame is compared with a cold `render.frame` in B (M-REN-1). EEVEE runs through `render.frame` (scene settings, i.e. eevee_full fidelity) and `render.frame` preview presets / contact sheets (all three preview modes).
+
+### Hair guide geometry — `tests/pbt_hair_gpu.rs`
+
+- **P-HAIR-GPU-1**: moving head poses round-trip world and bind coordinates.
+- **P-HAIR-GPU-2**: a translating sphere and moving edge can cross strictly
+  between two clear samples. Detect either traversal and certify a separated pass.
+- **P-HAIR-GPU-3**: rest-frame increments of coiled guides are unit
+  quaternions; a collapsed edge is invalid.
+- **P-HAIR-GPU-4**: an incomplete or truncated PC2 stream fails; a complete
+  carrier has the declared point count, byte length and little-endian fields.
+
+The GPU-free properties do not instantiate a device. The ignored
+`ba-hair-gpu/tests/gpu_hair.rs` test exercises real hardware, including hard
+length projection, swept segment checks and repeatable output on one device.
+- **P-HAIR-GPU-5 / 6:** gravitational equilibrium of a free swivel and the
+  loaded elastic throat versus a hard horizontal boundary.
+- **P-HAIR-GPU-7 / 8:** distal shear, scaled bending compliance and anchor
+  moment; torque balance, unwrapped roll and sign-continuous material frames.
+- **P-HAIR-GPU-9 / 10:** arc-resolution and clock invariants; co-moving frames
+  and guide permutation.
+- **P-HAIR-GPU-11 / 12:** quadratic crossflow, axial resistance, area
+  saturation, implicit slip and conservative inter-guide exchange.
+- **P-HAIR-GPU-13 / 14:** moving-surface Coulomb friction and interior swept
+  contact with spheres, capsules and moving triangles.
+- **P-HAIR-GPU-15 / 16:** explicit angular samples versus endpoint lerp;
+  coupled compliance, elastic extension and nonconvergence rejection.
+- **P-HAIR-GPU-17 / 18:** rotation-equivariant material-edge followers and
+  cache fingerprint, payload, ordering and actor mismatch rejection.
+- **P-HAIR-GPU-19 / 20:** connected optical width, insertion, aperture and
+  posed triangle clearance. These are fixture properties. Run the hardware
+  tests and `follow` on real posed curves separately; neither a synthetic
+  image scan nor one passing guide certifies a groom.
