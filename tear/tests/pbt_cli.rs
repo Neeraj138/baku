@@ -1232,7 +1232,7 @@ fn globals_case() -> Gen<GlobalsCase> {
         let flat = |units: &[Vec<String>], tail: &[String]| -> Vec<String> {
             units.iter().flatten().chain(tail).cloned().collect()
         };
-        let (units, tail, invocation) = match below(src, 8)? {
+        let (units, tail, invocation) = match below(src, 9)? {
             0 => {
                 let cmd = pick(src, &SPECS)?.name.clone();
                 let rest = command_units(src)?;
@@ -1315,6 +1315,15 @@ fn globals_case() -> Gen<GlobalsCase> {
                 ],
                 vec![],
                 RefInv::Update(vec!["--channel".into(), "dev".into(), "--check".into()]),
+            ),
+            7 => (
+                vec![
+                    vec!["changelog".into()],
+                    vec!["--json".into()],
+                    vec!["--list".into()],
+                ],
+                vec![],
+                RefInv::Changelog(vec!["--json".into(), "--list".into()]),
             ),
             _ => (vec![vec!["version".to_string()]], vec![], RefInv::Version),
         };
