@@ -492,7 +492,8 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
             "render.frame" => &["view", "strict_warnings"],
             "render.contact_sheet" => &["views"],
             "render.sequence" => &["strict_warnings", "farm_calibration"],
-            "script.run" => &["rollback"],
+            "session.open" => &["no_default_extensions", "disable_extension"],
+            "script.run" => &["rollback", "no_default_extensions", "disable_extension"],
             _ => &[],
         };
         for key in advanced {
@@ -556,6 +557,18 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
         props.remove("degraded_warnings");
         props.remove("farm_ineligibility");
         props.remove("frame_reuse");
+        if spec.name == "render.frame" {
+            for key in [
+                "canvas",
+                "border",
+                "render_window",
+                "dataWindow",
+                "displayWindow",
+                "sha256",
+            ] {
+                props.remove(key);
+            }
+        }
         if matches!(spec.name.as_str(), "bake.physics" | "script.run") {
             props.remove("gpu_wait_ms");
             props.remove("gpu_slot");
