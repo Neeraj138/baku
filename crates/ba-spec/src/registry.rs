@@ -61,6 +61,9 @@ impl SpecRegistry {
                 | "image.diff"
                 | "export.glb"
                 | "mesh.sculpt_strokes"
+                | "spatial.clearance"
+                | "spatial.section"
+                | "scene.lint"
         )
     }
 
@@ -68,7 +71,7 @@ impl SpecRegistry {
     pub fn mcp_commands(&self) -> Vec<&CommandSpec> {
         self.specs
             .values()
-            .filter(|s| s.name != "scene.lint" && !Self::via_exec(&s.name))
+            .filter(|s| !Self::via_exec(&s.name))
             .collect()
     }
 
