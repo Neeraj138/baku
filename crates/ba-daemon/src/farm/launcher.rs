@@ -139,6 +139,15 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
         profile.update(driver);
         profile.update(model);
     }
+    #[cfg(windows)]
+    if device != Device::Cpu {
+        let adapters = super::windows_gpu::adapters().unwrap_or_default();
+        return Ok(Cohort {
+            abi,
+            device,
+            profile: super::windows_gpu::profile(profile, device, &adapters),
+        });
+    }
     Ok(Cohort {
         abi,
         device,
@@ -156,7 +165,6 @@ pub(super) struct Launcher {
     pub state: PathBuf,
     pub device: Device,
     pub running: Arc<AtomicBool>,
-    pub contained: bool,
 }
 
 impl Renderer for Launcher {
@@ -175,13 +183,14 @@ impl Renderer for Launcher {
         let stop = CancellationToken::new();
         let _guard = stop.clone().drop_guard();
         let result = self.launch(None, task, stop).await?;
-        ba_farm::png::validate(&result, [64, 64]).map_err(|_| Reason::Failed)?;
+        ba_farm::png::validate(&result, [64, 64]).map_err(|_| Reason::NoSandbox)?;
         self.ready.store(true, Ordering::Release);
         Ok(())
     }
 
     fn contained(&self) -> bool {
-        self.contained
+        // Device nodes can appear after login. Recheck on each connection.
+        sandbox::available(self.device)
     }
 
     fn busy(&self) -> bool {
@@ -190,7 +199,7 @@ impl Renderer for Launcher {
             return true;
         }
         let gpu = self.device != Device::Cpu;
-        !self.contained
+        !self.contained()
             || ba_supervisor::farm::local_priority(&self.demand)
             || if self.running.load(Ordering::Acquire) {
                 gpu_slot::farm_pressure(&self.config, gpu)
@@ -206,7 +215,7 @@ impl Renderer for Launcher {
         unit: Unit,
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
-        if !self.contained || self.device != recipe.device {
+        if !self.contained() || self.device != recipe.device {
             return Err(Reason::NoSandbox);
         }
         if !self.ready.load(Ordering::Acquire) {
@@ -250,17 +259,23 @@ impl Launcher {
         // A dropped connection cancels the task, but never drops its kernel
         // admission handles while the child might still be alive.
         let _cancel = stop.clone().drop_guard();
+        let failure = if task.probe {
+            Reason::NoSandbox
+        } else {
+            Reason::Failed
+        };
         tokio::spawn(async move {
             let result = render(&cfg, &dir, &exe, scene, task, stop, &running).await;
             running.store(false, Ordering::Release);
             match result {
                 Ok(Some(png)) => Ok(png),
                 Ok(None) => Err(Reason::LocalPriority),
-                Err(_) => Err(Reason::Failed),
+                Err(e) if e.is::<child::BackendUnavailable>() => Err(Reason::Failed),
+                Err(_) => Err(failure),
             }
         })
         .await
-        .map_err(|_| Reason::Failed)?
+        .map_err(|_| failure)?
     }
 }
 
@@ -273,9 +288,7 @@ async fn render(
     stop: CancellationToken,
     running: &AtomicBool,
 ) -> Result<Option<Vec<u8>>> {
-    let scratch = tempfile::Builder::new()
-        .prefix("render-")
-        .tempdir_in(state)?;
+    let scratch = super::scratch::create(state)?;
     let output = scratch.path().join("out");
     let input = match &scene {
         // Seatbelt requires the input and output to be private siblings.
@@ -352,6 +365,9 @@ async fn render(
         let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         loop {
             if let Some(success) = job.try_wait()? {
+                if task.probe && job.exit_code() == Some(child::BACKEND_UNAVAILABLE as u32) {
+                    return Err(anyhow::anyhow!(child::BackendUnavailable));
+                }
                 ensure!(success, "render child refused unit");
                 break;
             }
@@ -425,7 +441,13 @@ async fn render(
             _ = stop.cancelled() => { process.kill().await?; false }
             _ = pressure, if gpu => { process.kill().await?; return Ok(None); }
             _ = tokio::time::sleep(Duration::from_secs(600)) => { process.kill().await?; false }
-            result = process.wait() => result?.success(),
+            result = process.wait() => {
+                let status = result?;
+                if task.probe && status.code() == Some(child::BACKEND_UNAVAILABLE) {
+                    return Err(anyhow::anyhow!(child::BackendUnavailable));
+                }
+                status.success()
+            },
         };
         drop(slot);
         drop(permit);

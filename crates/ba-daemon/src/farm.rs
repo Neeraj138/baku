@@ -9,6 +9,9 @@ mod launcher;
 mod metal;
 #[cfg(all(test, target_os = "linux", feature = "script"))]
 mod physical;
+mod scratch;
+#[cfg(any(windows, test))]
+mod windows_gpu;
 
 use admin::{Admin, Reply};
 use anyhow::{Context, Result, bail, ensure};
@@ -31,7 +34,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -91,7 +94,22 @@ impl Policy {
             .unwrap_or(device != Device::Cpu && launcher::known_release())
     }
 
+    fn with_cpu_override(mut self, cpu: bool) -> Self {
+        if cpu {
+            self.device = Some("CPU".into());
+        }
+        self
+    }
+
     fn devices(&self, cfg: &BaConfig) -> Result<Vec<Device>> {
+        self.candidates(cfg, platform_gpus)
+    }
+
+    fn candidates(
+        &self,
+        cfg: &BaConfig,
+        detect: impl FnOnce() -> Vec<Device>,
+    ) -> Result<Vec<Device>> {
         let can_gpu = cfg.gpu != ba_protocol::GpuMode::Off && cfg.gpu_slots > 0;
         let requested = self.device.as_deref().unwrap_or(&cfg.cycles_device);
         if !can_gpu {
@@ -107,28 +125,7 @@ impl Policy {
             ]);
         }
 
-        // Try only platform candidates. A driver file or OS is never proof
-        // of availability: each worker must pass its own exact-device probe.
-        #[cfg(target_os = "linux")]
-        let gpu = if Path::new("/dev/nvidia0").exists()
-            && fs::read_dir("/proc/driver/nvidia/gpus")
-                .is_ok_and(|mut entries| entries.nth(1).is_none())
-        {
-            &[Device::Optix, Device::Cuda][..]
-        } else {
-            &[]
-        };
-        #[cfg(target_os = "macos")]
-        let gpu = &[Device::Metal];
-        #[cfg(windows)]
-        let gpu: &[Device] = if platform::nvidia_driver_present() {
-            &[Device::Optix, Device::Cuda, Device::Hip, Device::Oneapi]
-        } else if platform::usable_gpu_device().is_some() {
-            &[Device::Hip, Device::Oneapi]
-        } else {
-            &[]
-        };
-        let mut devices = gpu.to_vec();
+        let mut devices = detect();
         if requested == "AUTO" {
             devices.push(Device::Cpu);
         }
@@ -143,6 +140,32 @@ impl Policy {
             loopback: self.loopback,
         }
     }
+}
+
+fn platform_gpus() -> Vec<Device> {
+    if platform::usable_gpu_device().is_none() {
+        return vec![];
+    }
+    // Try only platform candidates. A driver file or OS is never proof
+    // of availability: each worker must pass its own exact-device probe.
+    #[cfg(target_os = "linux")]
+    let gpu = if Path::new("/dev/nvidia0").exists()
+        && fs::read_dir("/proc/driver/nvidia/gpus")
+            .is_ok_and(|mut entries| entries.nth(1).is_none())
+    {
+        &[Device::Optix, Device::Cuda][..]
+    } else {
+        &[]
+    };
+    #[cfg(target_os = "macos")]
+    let gpu = &[Device::Metal];
+    #[cfg(windows)]
+    let gpu: &[Device] = if platform::nvidia_driver_present() {
+        &[Device::Optix, Device::Cuda, Device::Hip, Device::Oneapi]
+    } else {
+        &[Device::Hip, Device::Oneapi]
+    };
+    gpu.to_vec()
 }
 
 #[test]
@@ -222,16 +245,79 @@ fn host(
     }
 }
 
+/// Latch a validated sibling version until all existing work has committed.
+/// Both the broker clock and the pre-admission checks share this decision.
+struct Upgrade {
+    running: farm::upgrade::Broker,
+    target: OnceLock<PathBuf>,
+}
+
+impl Upgrade {
+    fn pending(&self) -> bool {
+        if self.target.get().is_none()
+            && let Some(path) = self.running.replacement()
+        {
+            let _ = self.target.set(path);
+        }
+        self.target.get().is_some()
+    }
+}
+
+/// A login manager retries crashes. Persisted configuration and trust
+/// errors need operator action instead of another identical launch.
+#[derive(Debug)]
+struct Permanent(&'static str);
+
+impl std::fmt::Display for Permanent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+async fn listen(home: &Home, network: Network, port_file: &Path) -> Result<ba_farm::home::Server> {
+    let port = match fs::read_to_string(port_file) {
+        Ok(text) => text
+            .trim()
+            .parse::<u16>()
+            .context(Permanent("invalid home.port"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    let server = match home.listen_on(network, port).await {
+        Ok(server) => server,
+        Err(e)
+            if port != 0
+                && !home.active()
+                && e.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::AddrInUse)
+                }) =>
+        {
+            home.listen(network).await?
+        }
+        Err(e) => return Err(e).with_context(|| format!("binding farm home UDP port {port}")),
+    };
+    let actual = server.port()?;
+    if actual != port {
+        ba_supervisor::durable::write_atomic(port_file, actual.to_string().as_bytes())?;
+    }
+    Ok(server)
+}
+
 struct Broker {
+    upgrade: Arc<Upgrade>,
     root: PathBuf,
     state: PathBuf,
     policy: Policy,
+    config: BaConfig,
     activate: bool,
     requests: mpsc::Receiver<admin::Request>,
 }
 
 impl Broker {
-    async fn home(mut self, trust: Trust, cap: Hash) -> Result<()> {
+    async fn home(mut self, trust: Trust, cap: Hash) -> Result<bool> {
+        let upgrade = self.upgrade.clone();
         let inventory_root = self.root.clone();
         let trust = trust
             .with_current_generations(move |ids| farm::current_generations(&inventory_root, ids));
@@ -240,7 +326,13 @@ impl Broker {
             Device::Cpu,
             self.policy.mixed(Device::Cpu),
         )?];
-        for device in self.policy.devices(&BaConfig::load()?)?.into_iter().rev() {
+        for device in self
+            .policy
+            .devices(&self.config)
+            .context(Permanent("invalid farm device policy"))?
+            .into_iter()
+            .rev()
+        {
             if device != Device::Cpu {
                 cohorts.push(launcher::cohort(device, self.policy.mixed(device))?);
             }
@@ -252,23 +344,14 @@ impl Broker {
             .with_mixed_gpu_profiles(self.policy.mixed(Device::Optix))
             .with_generation_check(move |name,generation|
                 matches!(farm::generation(&root,name),Ok(Some(g)) if g==generation))
+            .with_upgrade_check(move || upgrade.pending())
             .with_decoder(launcher::decode);
-        let port_file = self.state.join("home.port");
-        let port = match fs::read_to_string(&port_file) {
-            Ok(text) => text.trim().parse::<u16>()?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e.into()),
-        };
-        let server = home.listen_on(self.policy.network(), port).await?;
-        if port == 0 {
-            ba_supervisor::durable::write_atomic(
-                &port_file,
-                server.port()?.to_string().as_bytes(),
-            )?;
-        }
+        let server = listen(&home, self.policy.network(), &self.state.join("home.port")).await?;
         let sessions = ipc::Listener::bind(farm::session_path(&self.root), cap)?;
         sessions.sessions(self.root.clone(), home.clone());
+        self.upgrade.running.publish(&self.root, false)?;
         respond_ready(self.activate)?;
+        let mut draining = false;
         let mut clock = interval(Duration::from_secs(1));
         let grace = Instant::now() + Duration::from_secs(30);
         loop {
@@ -282,6 +365,13 @@ impl Broker {
                     Some(request)
                 }
             };
+            if home.active() && home.upgrade_ready() {
+                break;
+            }
+            if self.upgrade.pending() && !draining {
+                self.upgrade.running.publish(&self.root, true)?;
+                draining = true;
+            }
             let mut stopping = false;
             if let Some(mut request) = request {
                 let result = match &request.action {
@@ -309,61 +399,30 @@ impl Broker {
         if !home.active() {
             admin::enabled(false)?;
         }
-        Ok(())
+        Ok(home.active() && self.upgrade.pending())
     }
 
-    async fn worker(mut self, trust: Trust) -> Result<()> {
-        let cfg = BaConfig::load()?;
-        let mut devices = self.policy.devices(&cfg)?.into_iter();
+    async fn worker(mut self, trust: Trust) -> Result<bool> {
+        let upgrade = self.upgrade.clone();
+        let cfg = self.config;
+        let mut devices = self
+            .policy
+            .devices(&cfg)
+            .context(Permanent("invalid farm device policy"))?
+            .into_iter();
         let device = devices.next().context("no farm device")?;
-        let contained = ba_farm::sandbox::available(device);
-        // We hold both lifetime locks and bubblewrap ties its PID namespace
-        // to the launcher. Only remove our abandoned one-attempt scratch.
-        for entry in fs::read_dir(&self.state)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name
-                .to_str()
-                .and_then(|s| s.strip_prefix("render-"))
-                .is_some_and(|suffix| {
-                    suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
-                && entry.file_type()?.is_dir()
-                && entry.path().join("scene.blend").is_file()
-            {
-                fs::remove_dir_all(entry.path())?;
-            }
-        }
-        // An interrupted download may leave a multi-GiB private spool.
+        scratch::sweep(&self.state);
         let cache = self.state.join("cache");
-        if cache.is_dir() && !cache.is_symlink() {
-            for entry in fs::read_dir(&cache)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .and_then(|name| name.strip_prefix("scene-"))
-                        .and_then(|name| name.strip_suffix(".blend"))
-                        .is_some_and(|id| {
-                            id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric())
-                        })
-                {
-                    fs::remove_file(entry.path())?;
-                }
-            }
-        }
         let launcher = launcher::Launcher {
             #[cfg(target_os = "macos")]
             pool: Default::default(),
-            exe: std::env::current_exe()?,
+            exe: std::env::current_exe()?.canonicalize()?,
             ready: Default::default(),
             demand: farm::demand_file(&self.root)?,
             config: cfg,
             state: self.state.clone(),
             device,
             running: Default::default(),
-            contained,
         };
         #[cfg(target_os = "macos")]
         let intervals = launcher.pool.history.clone();
@@ -376,10 +435,13 @@ impl Broker {
                 launcher,
             )
             .await?
+            .with_upgrade_check(move || upgrade.pending())
             .with_scene_quota(self.policy.max_scene_bytes)
             .with_probe_retry(devices.len() > 0),
         );
+        self.upgrade.running.publish(&self.root, false)?;
         respond_ready(self.activate)?;
+        let mut draining = false;
         let mut attempts = JoinSet::new();
         let mut clock = interval(Duration::from_secs(1));
         let mut backoff = 1;
@@ -398,13 +460,18 @@ impl Broker {
                 _ = sleep_until(next), if resume && worker.home().is_some() && attempts.is_empty() => {
                     let peer = worker.clone();
                     started = Instant::now();
-                    attempts.spawn(async move {
-                        let session = peer.connect(None).await?;
-                        peer.serve(session).await
-                    });
+                    // Return the dial to the broker before serving. A fresh
+                    // ticket can supersede a pending dial without racing
+                    // the first lease of a newly acknowledged connection.
+                    attempts.spawn(async move {peer.connect(None).await.map(Some)});
                     None
                 }
-                _ = attempts.join_next(), if !attempts.is_empty() => {
+                result = attempts.join_next(), if !attempts.is_empty() => {
+                    if let Some(Ok(Ok(Some(session))))=result {
+                        let peer=worker.clone();
+                        attempts.spawn(async move {peer.serve(session).await.map(|()|None)});
+                        continue;
+                    }
                     if worker.home().is_none() {
                         admin::enabled(false)?;
                         revoked = true;
@@ -420,7 +487,6 @@ impl Broker {
                         peer.retry_probe(cohort, devices.len() > 0, |launcher| {
                             launcher.device = next_device;
                             launcher.ready = Default::default();
-                            launcher.contained = ba_farm::sandbox::available(next_device);
                         })?;
                         next = Instant::now();
                         continue;
@@ -440,21 +506,26 @@ impl Broker {
                 let reply = match &request.action {
                     Admin::Who => Reply::Who {
                         id: worker.id().to_string(),
-                        paired: worker.home().is_some(),
+                        paired: worker.is_paired(),
                     },
-                    Admin::Resume if worker.home().is_some() => {
+                    Admin::Resume if worker.is_paired() => {
                         resume = true;
                         next = Instant::now();
                         Reply::Ok
                     }
-                    Admin::Join { ticket } if attempts.is_empty() => {
+                    Admin::Join { ticket } if attempts.is_empty() || !worker.is_paired() => {
+                        // A pending resume can only be dialing, never rendering.
+                        if !attempts.is_empty() {
+                            attempts.shutdown().await;
+                        }
                         match worker.connect(Some(ticket)).await {
                             Ok(session) => {
                                 admin::enabled(true)?;
                                 resume = true;
                                 started = Instant::now();
                                 let peer = worker.clone();
-                                attempts.spawn(async move { peer.serve(session).await });
+                                attempts
+                                    .spawn(async move { peer.serve(session).await.map(|()| None) });
                                 Reply::Ok
                             }
                             Err(_) => Reply::Rejected,
@@ -471,6 +542,16 @@ impl Broker {
                 if revoked {
                     break;
                 }
+            }
+            if resume && worker.upgrade_ready() {
+                // No leases are running. Cancel only idle dials/probes before
+                // closing storage and releasing the lifetime locks.
+                attempts.shutdown().await;
+                break;
+            }
+            if self.upgrade.pending() && !draining {
+                self.upgrade.running.publish(&self.root, true)?;
+                draining = true;
             }
             let snapshot = worker.snapshot();
             #[cfg(target_os = "macos")]
@@ -498,17 +579,18 @@ impl Broker {
         if revoked {
             purge_cache()?;
         }
-        Ok(())
+        Ok(!revoked && resume && self.upgrade.pending())
     }
 }
 
-fn run(role: Role, activate: bool) -> Result<()> {
+fn run(role: Role, activate: bool, cpu: bool, upgrade: Arc<Upgrade>) -> Result<bool> {
     // An installed login service can outlive its final revocation. In that
     // state even an explicit --resume must not open endpoints or read keys.
-    if !activate && !BaConfig::load()?.farm {
-        return Ok(());
-    }
     let [admin_cap, session_cap] = admin::capabilities(activate)?;
+    let config = BaConfig::load().context(Permanent("invalid Baku configuration"))?;
+    if !activate && !config.farm {
+        return Ok(false);
+    }
     let root = platform::runtime_dir();
     let private = farm::prepare_endpoints(&root)?;
     let _lock = fs::OpenOptions::new()
@@ -517,13 +599,17 @@ fn run(role: Role, activate: bool) -> Result<()> {
         .write(true)
         .owner_only()
         .open(private.join("broker.lock"))?;
-    _lock.try_lock().context("broker already running")?;
-    let dir = trust_dir()?;
-    let policy = Policy::load(&dir)?;
-    let trust = Trust::open(&dir, role)?;
+    _lock
+        .try_lock()
+        .context(Permanent("broker already running"))?;
+    let dir = trust_dir().context(Permanent("invalid farm configuration directory"))?;
+    let policy = Policy::load(&dir)
+        .context(Permanent("invalid farm-policy.json"))?
+        .with_cpu_override(cpu);
+    let trust = Trust::open(&dir, role).context(Permanent("cannot open farm trust"))?;
     if !activate && !trust.active() {
         admin::enabled(false)?;
-        return Ok(());
+        return Ok(false);
     }
     // One key cannot acquire a second live broker by copying its files to
     // another runtime root. An abstract address disappears on process death.
@@ -542,9 +628,11 @@ fn run(role: Role, activate: bool) -> Result<()> {
     let state = state_dir()?;
     let admin = ipc::Listener::bind(farm::admin_path(&root), admin_cap)?;
     let broker = Broker {
+        upgrade,
         root: root.clone(),
         state,
         policy,
+        config,
         activate,
         requests: admin::accept(admin),
     };
@@ -564,30 +652,180 @@ fn run(role: Role, activate: bool) -> Result<()> {
     result
 }
 
+/// Unlike exec, CreateProcess can start the next broker while the previous
+/// listener threads still own the trust store. Wait for kernel cleanup first.
+#[cfg(windows)]
+fn wait_for_predecessor() -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    let Ok(value) = std::env::var("BAKU_FARM_PREDECESSOR") else {
+        return Ok(());
+    };
+    // SAFETY: synchronization access only. A missing PID has already exited.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, value.parse()?) };
+    if !process.is_null() {
+        // SAFETY: the handle is live and closed exactly once after waiting.
+        let status = unsafe {
+            let status = WaitForSingleObject(process, 5000);
+            CloseHandle(process);
+            status
+        };
+        ensure!(status == WAIT_OBJECT_0, "previous broker has not exited");
+    }
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 pub fn entry() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [mode] if mode == "--render-child" => child::serve(),
+        [mode] if mode == "--render-child" => match child::serve() {
+            Err(error) if error.is::<child::BackendUnavailable>() => {
+                eprintln!("ba-daemon: {error:#}");
+                std::process::exit(child::BACKEND_UNAVAILABLE)
+            }
+            result => result,
+        },
         [mode] if mode == "--farm-verify" => launcher::verify(),
         [mode, rest @ ..] if mode == "--farm-admin" => admin::run(rest),
         [mode, rest @ ..] if mode == "--farm-home" || mode == "--farm-worker" => {
+            let (rest, cpu) = match rest {
+                [args @ .., flag] if flag == "--cpu" && mode == "--farm-worker" => (args, true),
+                _ => (rest, false),
+            };
             let activate = match rest {
                 [resume, flag] if resume == "--resume" && flag == "--activate" => true,
                 [resume] if resume == "--resume" => false,
                 [] => false,
                 _ => bail!("invalid broker arguments"),
             };
-            run(
-                if mode == "--farm-home" {
-                    Role::Home
-                } else {
-                    Role::Worker
-                },
-                activate,
-            )
+            let role = if mode == "--farm-home" {
+                Role::Home
+            } else {
+                Role::Worker
+            };
+            #[cfg(windows)]
+            wait_for_predecessor()?;
+            let upgrade = Arc::new(Upgrade {
+                running: farm::upgrade::Broker::running()?,
+                target: OnceLock::new(),
+            });
+            // Old login definitions may still point at a version directory.
+            // Resume only: activation's inherited bootstrap pipes are single use.
+            let restart = if !activate && upgrade.pending() {
+                true
+            } else {
+                match run(role, activate, cpu, upgrade.clone()) {
+                    Err(e) if !activate && !rest.is_empty() && e.is::<Permanent>() => {
+                        eprintln!("ba-daemon: {e:#}");
+                        std::process::exit(farm::service::EXIT_STOPPED);
+                    }
+                    result => result?,
+                }
+            };
+            if restart {
+                let target = upgrade.target.get().context("missing replacement")?;
+                let mut cmd = std::process::Command::new(target);
+                cmd.args([mode, "--resume"]);
+                if cpu {
+                    cmd.arg("--cpu");
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    return Err(cmd.exec().into());
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.env("BAKU_FARM_PREDECESSOR", std::process::id().to_string())
+                        .creation_flags(0x0800_0000)
+                        .spawn()?;
+                }
+            }
+            Ok(())
         }
         _ => bail!("invalid farm mode"),
     }
+}
+
+#[test]
+fn auto_prefers_hardware_but_never_probes_after_opt_out() {
+    let policy = Policy::default();
+    let cfg = BaConfig::default();
+    assert_eq!(cfg.gpu, ba_protocol::GpuMode::Auto);
+    assert!(cfg.gpu_slots > 0);
+    let cpu = Policy::default().with_cpu_override(true);
+    assert_eq!(
+        cpu.candidates(&cfg, || panic!("--cpu")).unwrap(),
+        [Device::Cpu]
+    );
+    for gpu in [
+        Device::Metal,
+        Device::Optix,
+        Device::Cuda,
+        Device::Hip,
+        Device::Oneapi,
+    ] {
+        assert_eq!(
+            policy.candidates(&cfg, || vec![gpu]).unwrap(),
+            [gpu, Device::Cpu]
+        );
+    }
+    assert_eq!(policy.candidates(&cfg, Vec::new).unwrap(), [Device::Cpu]);
+    for text in [
+        r#"{"gpu":"off"}"#,
+        r#"{"gpu_slots":0}"#,
+        r#"{"cycles_device":"CPU"}"#,
+    ] {
+        let cfg = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            policy.candidates(&cfg, || panic!("opted out")).unwrap(),
+            [Device::Cpu]
+        );
+    }
+    let pinned = Policy {
+        device: Some("CPU".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        pinned.candidates(&cfg, || panic!("pinned")).unwrap(),
+        [Device::Cpu]
+    );
+}
+
+#[tokio::test]
+async fn occupied_home_port_is_replaced_only_without_existing_routes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let net = Network {
+        loopback: true,
+        ..Network::default()
+    };
+    let port_file = dir.path().join("home.port");
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let port = taken.local_addr()?.port();
+    let cohort = ba_farm::broker::Cohort {
+        abi: [1; 32],
+        device: Device::Cpu,
+        profile: [2; 32],
+    };
+    let home = Home::new(
+        Trust::open(&dir.path().join("home"), Role::Home)?,
+        dir.path().join("runs"),
+        vec![cohort],
+    )?;
+    fs::write(&port_file, port.to_string())?;
+    let server = listen(&home, net, &port_file).await?;
+    assert_ne!(server.port()?, port);
+    assert_eq!(fs::read_to_string(&port_file)?, server.port()?.to_string());
+    let worker = Trust::open(&dir.path().join("worker"), Role::Worker)?;
+    home.host(worker.id(), [1; 16], server.address()?)?;
+    server.shutdown().await?;
+    fs::write(&port_file, port.to_string())?;
+    assert!(listen(&home, net, &port_file).await.is_err());
+    assert_eq!(fs::read_to_string(port_file)?, port.to_string());
+    Ok(())
 }
