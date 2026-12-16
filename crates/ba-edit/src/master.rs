@@ -20,7 +20,7 @@ pub(crate) struct Calibration {
 }
 
 impl Calibration {
-    pub fn adjust(&mut self, m: &Meter, settings: Mastering) -> Result<bool> {
+    pub fn adjust(&mut self, m: &Meter, settings: &Mastering) -> Result<bool> {
         let excess = m.true_peak_dbtp.map_or(0., |p| p - settings.ceiling());
         let error = match settings.loudness_lufs {
             Some(target) => {
@@ -109,7 +109,7 @@ pub(crate) struct Print {
 
 pub(crate) fn process(
     pcm: &mut [f32],
-    settings: Mastering,
+    settings: &Mastering,
     calibration: Calibration,
 ) -> Result<Print> {
     let [num, den] = settings.gain_ratio;
@@ -197,7 +197,7 @@ mod tests {
             true_peak_dbtp: Some(-1.5),
             ..Default::default()
         };
-        let print = process(&mut pcm, settings, Calibration::default())?;
+        let print = process(&mut pcm, &settings, Calibration::default())?;
         let m = meter::measure(&pcm)?;
         assert!((m.lufs.unwrap() + 16.).abs() < 0.2 && m.true_peak_dbtp.unwrap() <= -1.5);
         assert!(print.reduction_db > 8. && print.gain_db.unwrap() > 5.);
@@ -216,6 +216,6 @@ mod tests {
             loudness_lufs: Some(-16.),
             ..Default::default()
         };
-        assert!(process(&mut silence, settings, Calibration::default()).is_err());
+        assert!(process(&mut silence, &settings, Calibration::default()).is_err());
     }
 }
