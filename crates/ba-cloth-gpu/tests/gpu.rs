@@ -295,3 +295,143 @@ fn acute_ridge_repels_from_the_exterior_in_both_face_orders() {
         faces.swap(0, 1);
     }
 }
+
+#[test]
+#[ignore = "requires GPU"]
+fn resident_half_turn_visibility_and_late_fallback() {
+    use ba_cloth_gpu::Collider;
+    use ba_eval_gpu::{Mesh, Modifier, Pose};
+    use glam::{Mat4, Vec3};
+    let mesh = Mesh {
+        positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+        edges: vec![[0, 1], [1, 2], [2, 0]],
+        faces: vec![vec![0, 1, 2]],
+    };
+    let skin = Modifier::Armature {
+        weights: vec![vec![(0, 1.)]; 3],
+        poses: vec![vec![Mat4::IDENTITY]],
+        rig_to_mesh: vec![],
+        preserve_volume: true,
+    };
+    let mut source = Collider::new(3, Some((&mesh, &[skin])), 1 << 20).unwrap();
+    let pose = |m| Pose {
+        armatures: vec![(vec![m], Mat4::IDENTITY)],
+        targets: vec![],
+    };
+    let world = Mat4::from_scale(Vec3::new(-1.5, 0.75, 1.));
+    let turn = Mat4::from_rotation_z(std::f32::consts::PI);
+    source.evaluate(pose(turn), world, true).unwrap();
+    for (p, q) in source
+        .read_positions()
+        .unwrap()
+        .into_iter()
+        .zip(&mesh.positions)
+    {
+        assert!(Vec3::from(p).distance((world * turn).transform_point3((*q).into())) < 1e-6);
+    }
+    let mut reference = source.read_positions().unwrap();
+    source.check_bind_pose(&reference, 1 << 20).unwrap();
+    reference[1][2] += 0.000002;
+    assert!(source.check_bind_pose(&reference, 1 << 20).is_err());
+    let mut solver =
+        Solver::new(sheet(), Settings::default(), &[[0.; 3]; 3], &[[0, 1, 2]]).unwrap();
+    solver
+        .bind_evaluated(std::slice::from_ref(&source))
+        .unwrap();
+    let goals = [[0., 0., 0.02], [0.1, 0., 0.02], [0.; 3], [0.; 3]];
+    for _ in 0..6 {
+        source.evaluate(pose(turn), world, true).unwrap();
+        solver.enqueue(&goals, &[]).unwrap();
+    }
+    // The pose stops qualifying for DQ. The same solver must continue
+    // with Blender's uploaded local points, keeping a moving contact.
+    assert!(
+        source
+            .evaluate(pose(Mat4::from_scale(Vec3::splat(1.1))), world, true)
+            .is_err()
+    );
+    let lifted = Mat4::from_translation(Vec3::Z * 0.002) * world;
+    let fallback = mesh
+        .positions
+        .iter()
+        .map(|&p| turn.transform_point3(p.into()).to_array())
+        .collect::<Vec<_>>();
+    source.upload(&fallback, lifted, true).unwrap();
+    solver.enqueue(&goals, &[]).unwrap();
+    for _ in 0..4 {
+        source.upload(&[], Mat4::ZERO, false).unwrap();
+        solver.enqueue(&goals, &[]).unwrap();
+    }
+    drop(source);
+    let frames = solver.drain().unwrap();
+    assert!(frames[5][2][2] >= 0.00299);
+    assert!(frames[6][2][2] >= 0.00499);
+    assert!(frames[10][2][2] < 0.);
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn late_medial_axis_rejects_before_advancing_motion() {
+    use ba_cloth_gpu::Collider;
+    use ba_eval_gpu::{Mesh, Modifier, Pose};
+    use glam::{Mat4, Vec3};
+    let plane = |z| [[-1., -1., z], [1., -1., z], [0., 1., z]];
+    let mesh = Mesh {
+        positions: vec![[0., 0., 0.], [0.1, 0., 0.], [0., 0.1, 0.]],
+        faces: vec![vec![0, 1, 2]],
+        edges: vec![[0, 1], [1, 2], [2, 0]],
+    };
+    let stack = [Modifier::Shrinkwrap {
+        triangles: vec![plane(-0.01), plane(0.01)],
+        offset: 0.,
+    }];
+    let mut body = Collider::new(3, Some((&mesh, &stack)), 1 << 20).unwrap();
+    let pose = |dz| Pose {
+        armatures: vec![],
+        targets: vec![Mat4::from_translation(Vec3::Z * dz)],
+    };
+    body.evaluate(pose(0.002), Mat4::IDENTITY, true).unwrap();
+    let initial = body.read_positions().unwrap();
+    assert!((initial[0][2] + 0.008).abs() < 1e-6);
+    // Only the later pose is ambiguous. A partial write would poison
+    // the previous endpoint for the Blender upload on this same frame.
+    let error = body.evaluate(pose(1e-7), Mat4::IDENTITY, true).unwrap_err();
+    assert!(error.contains("ambiguous SHRINKWRAP"), "{error}");
+    assert_eq!(body.read_positions().unwrap(), initial);
+    body.evaluate(pose(-0.002), Mat4::IDENTITY, true).unwrap();
+    assert!((body.read_positions().unwrap()[0][2] - 0.008).abs() < 1e-6);
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn shrinkwrap_large_translation_cancellation() {
+    use ba_cloth_gpu::Collider;
+    use ba_eval_gpu::{Mesh, Modifier, Pose};
+    use glam::{Mat4, Vec3};
+    let plane = |z| [[-1., -1., z], [1., -1., z], [0., 1., z]];
+    let mesh = Mesh {
+        positions: vec![
+            [0., 0., 1024.0001],
+            [0.1, 0., 1024.0001],
+            [0., 0.1, 1024.0001],
+        ],
+        faces: vec![vec![0, 1, 2]],
+        edges: vec![[0, 1], [1, 2], [2, 0]],
+    };
+    let stack = [Modifier::Shrinkwrap {
+        triangles: vec![plane(-0.01), plane(0.01)],
+        offset: 0.,
+    }];
+    let mut body = Collider::new(3, Some((&mesh, &stack)), 1 << 20).unwrap();
+    let pose = Pose {
+        armatures: vec![],
+        targets: vec![Mat4::from_translation(Vec3::Z * 1024.)],
+    };
+    // The gap after subtraction is just one input ulp. Computing the
+    // tolerance from that small residual alone would miss this ambiguity.
+    assert!(
+        body.evaluate(pose, Mat4::IDENTITY, true)
+            .unwrap_err()
+            .contains("ambiguous SHRINKWRAP")
+    );
+}

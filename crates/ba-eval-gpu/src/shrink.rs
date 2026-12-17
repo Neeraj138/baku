@@ -105,11 +105,30 @@ pub(crate) fn build(mesh: &Mesh, triangles: &[[[f32; 3]; 3]], offset: f32) -> Re
     }
 
     Ok(Pass {
-        shader: include_str!("shrink.wgsl"),
+        shader: concat!(include_str!("shrink.wgsl"), "\nfn ambiguous_hit() {}"),
         data,
         count: mesh.positions.len(),
         repeats: 1,
     })
+}
+
+pub(super) const STREAM: &str = concat!(
+    include_str!("shrink.wgsl"),
+    r#"
+@group(0) @binding(4) var<storage,read_write> ambiguous:atomic<u32>;
+fn ambiguous_hit(){ atomicStore(&ambiguous,1u); }
+"#
+);
+
+/// Append a single initial-to-current target transform after the static BVH.
+pub(super) fn add_transform(pass: &mut Pass) -> Result<u64> {
+    pass.shader = STREAM;
+    let start = pass.data.len();
+    u32::try_from(start + 16)?;
+    pass.data[3] = start as u32;
+    pass.data
+        .extend(glam::Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
+    Ok(4 * start as u64)
 }
 
 fn build_node(
