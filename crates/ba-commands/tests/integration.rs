@@ -236,6 +236,9 @@ mod library_paths;
 #[path = "matrix_normalize_matches_stock.rs"]
 mod matrix_normalize_matches_stock;
 #[cfg(feature = "script")]
+#[path = "mesh_buffers.rs"]
+mod mesh_buffers;
+#[cfg(feature = "script")]
 #[path = "mirror_fences.rs"]
 mod mirror_fences;
 #[cfg(feature = "script")]
