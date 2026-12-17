@@ -64,6 +64,7 @@ const COMMANDS: &[&str] = &[
     "mesh.decimate",
     "mesh.from_buffers",
     "mesh.compare",
+    "mesh.evaluate",
     "config.get",
     "config.set",
 ];

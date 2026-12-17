@@ -239,6 +239,9 @@ mod matrix_normalize_matches_stock;
 #[path = "mesh_buffers.rs"]
 mod mesh_buffers;
 #[cfg(feature = "script")]
+#[path = "mesh_evaluate.rs"]
+mod mesh_evaluate;
+#[cfg(feature = "script")]
 #[path = "mesh_remesh.rs"]
 mod mesh_remesh;
 #[cfg(feature = "script")]

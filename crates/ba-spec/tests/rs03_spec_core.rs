@@ -653,6 +653,7 @@ fn mutating_and_image_flags_are_accurate() {
         ("mesh.decimate", true, false),
         ("mesh.from_buffers", true, false),
         ("mesh.compare", false, false),
+        ("mesh.evaluate", true, false),
         ("render.frame", false, true),
         ("render.contact_sheet", false, true),
         ("render.sequence", false, false),
@@ -675,7 +676,7 @@ fn mutating_and_image_flags_are_accurate() {
         ("schema.describe", false, false),
         ("script.run", true, true),
     ];
-    assert_eq!(expectations.len(), 50);
+    assert_eq!(expectations.len(), 51);
     for (name, mutating, returns_image) in expectations {
         let spec = registry()
             .get(name)

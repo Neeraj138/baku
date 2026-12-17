@@ -33,6 +33,7 @@ ba-edit = { path = "../crates/ba-edit" }
 ba-fluid-gpu = { path = "../crates/ba-fluid-gpu", features = ["test-hooks"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
 ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
+ba-eval-gpu = { path = "../crates/ba-eval-gpu" }
 ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
 ba-cloth-gpu = { path = "../crates/ba-cloth-gpu" }
 ba-remesh-gpu = { path = "../crates/ba-remesh-gpu" }
