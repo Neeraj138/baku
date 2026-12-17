@@ -36,6 +36,8 @@ mod request;
 mod resample;
 mod scoped;
 mod sound;
+mod takes;
+pub use takes::{DiskTake, PathOp, discover_takes, frame_lock, register_render, render_lock};
 pub mod time;
 mod window;
 
