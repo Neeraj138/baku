@@ -67,6 +67,8 @@ impl SpecRegistry {
                 | "spatial.clearance"
                 | "spatial.section"
                 | "scene.lint"
+                | "rigid.solve"
+                | "rigid.presets"
         )
     }
 

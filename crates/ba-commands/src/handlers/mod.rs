@@ -20,6 +20,7 @@ mod mesh_sculpt;
 pub mod playback;
 pub mod render;
 pub mod render_console;
+pub mod rigid_gpu;
 pub mod scene;
 mod scene_targets;
 pub mod schema;
@@ -68,6 +69,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     mesh::register(reg);
     render::register(reg);
     bake::register(reg);
+    rigid_gpu::register(reg);
     bake_maps::register(reg);
     asset::register(reg);
     asset_library::register(reg);

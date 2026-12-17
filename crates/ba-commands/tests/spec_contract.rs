@@ -46,6 +46,8 @@ const COMMANDS: &[&str] = &[
     "bake.physics",
     "bake.maps",
     "bake.clear",
+    "rigid.solve",
+    "rigid.presets",
     "snapshot.save",
     "snapshot.restore",
     "snapshot.diff",

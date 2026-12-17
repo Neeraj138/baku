@@ -32,6 +32,7 @@ ba-ui-rpc = { path = "../crates/ba-ui-rpc" }
 ba-edit = { path = "../crates/ba-edit" }
 ba-fluid-gpu = { path = "../crates/ba-fluid-gpu", features = ["test-hooks"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
+ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
 ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
 glam = "0.30"
 ba-frames = { path = "../crates/ba-frames" }
