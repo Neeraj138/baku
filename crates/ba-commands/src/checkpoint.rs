@@ -169,6 +169,7 @@ fn save_into(
         // it, and a restore applies it instead of granting it.
         "freestyle_scripts_trusted": state.freestyle_scripts_trusted,
         "loaded_source":state.loaded_source,
+        "scene_access":state.access,
         "frame": identity.frame,
         "scene": identity.scene,
         "view_layer": identity.view_layer,
@@ -303,7 +304,16 @@ pub fn restore(
                 e.message
             )
         })?;
-    verify_digest(fields, &loaded, &restored)
+    verify_digest(fields, &loaded, &restored)?;
+    let access = fields
+        .get("scene_access")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    state.restore_access(access);
+    Ok(())
 }
 
 fn restore_filepath(engine: &BlenderEngine, expected: &str) -> Result<(), String> {
