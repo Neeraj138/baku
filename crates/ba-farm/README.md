@@ -105,14 +105,21 @@ without packing an export. For distribution, keep files beneath the
 saved scene directory or set `BAKU_FARM_FLUID_ROOT` on home to the absolute
 project directory. Links and escaping paths are refused. Requested samples,
 the sequence index and referenced scalar companions share the scene's
-verified transfer. Workers stage one frame at a time. No shared mount is
+verified transfer. Workers fetch only the samples in their current lease
+and bind one frame at a time. No shared mount is
 needed. These takes bypass the frame store to avoid stale proxy geometry.
 
 Host render settings and output names never become remote commands. The
-numeric recipe, exact scene and image receipts travel on `baku/render/1`.
+numeric recipe, exact scene and image receipts travel on `baku/render/1`
+or its negotiated `baku/render+swarm/1` extension.
 After authorization the worker requests only the missing leaves of one
-manifest, verified by SHA-256 and BLAKE3. The local `iroh-blobs` store has
-no network protocol or public blob tickets. There is one independently
+manifest, verified by SHA-256 and BLAKE3. For concurrent offers, Home
+signs a short-lived grant binding the run, participating endpoint keys and
+the exact shared leaves. Workers exchange only those leaves on the existing
+endpoint, verifying Bao before caching. A failed peer read falls back to
+Home. Check `farm.jobs[]` for `home_bytes_sent` (input including descriptors),
+`peer_bytes_transferred` (verified payload reported by prepared workers) and
+`cache_hit_bytes`. No public blob tickets are issued. There is one independently
 admitted render child per worker. Foreground requests, queue priority and
 residency pressure take precedence. The home actor also takes leases, verifies
 every result and owns final publication, labels, image statistics and MP4/audio.
@@ -134,7 +141,10 @@ configuration directory is read by the broker on activation. For example:
 To limit one worker to 8 GiB per scene, set `"max_scene_bytes":8589934592`
 in its policy. Omit it for the 64 GiB protocol envelope. Home maps private
 copies and workers stream verified leaves (up to 4 MiB) into a private spool.
-The 8 GiB `iroh-blobs` retention budget is independent: old leaves can be
+The independent `iroh-blobs` retention budget defaults to 32 GiB. Set
+`"cache_budget_gb":16` in `farm-policy.json` or override it with
+`BAKU_FARM_CACHE_GB` (integer 1–2048 GiB). It is capped at 70% of free
+plus retained space, reserving at least 4 GiB for other uses; old leaves can be
 evicted while a larger scene is staged. Workers check free disk for the spool,
 cold cache and, on macOS and Windows, a private sandbox copy. Windows also
 counts the private runtime copy. Allow additional space for outputs. Staging time scales with input size.

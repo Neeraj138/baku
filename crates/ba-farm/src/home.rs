@@ -54,6 +54,7 @@ impl Server {
     }
 }
 
+#[derive(Clone)]
 struct Handler {
     home: Home,
     network: Network,
@@ -105,6 +106,8 @@ impl ProtocolHandler for Handler {
 }
 
 struct Offer {
+    reserved: Option<Lease>,
+    slices: Option<Arc<crate::slices::Index>>,
     calibrate: bool,
     source: Hash,
     relay: Arc<std::sync::atomic::AtomicU64>,
@@ -138,7 +141,12 @@ impl Home {
             network,
             endpoint: ep.clone(),
         };
-        let router = register(Router::builder(ep).accept(ALPN, handler)).spawn();
+        let router = register(
+            Router::builder(ep)
+                .accept(crate::wire::SWARM_ALPN, handler.clone())
+                .accept(ALPN, handler),
+        )
+        .spawn();
         Ok(Server { router, network })
     }
 
@@ -175,6 +183,17 @@ impl Home {
         else {
             bail!("expected capabilities")
         };
+        let route = if conn.alpn() == crate::wire::SWARM_ALPN {
+            let Message::Routes { route_hints } = link.recv().await?.1 else {
+                bail!("expected routes")
+            };
+            EndpointTicket::decode_bytes(&route_hints)
+                .ok()
+                .map(|t| t.endpoint_addr().clone())
+                .filter(|addr| addr.id == peer && !addr.is_empty() && addr.addrs.len() <= 16)
+        } else {
+            None
+        };
         let cohort = Cohort {
             abi,
             profile,
@@ -194,6 +213,14 @@ impl Home {
             },
             cloud,
         )? {
+            if let Some(p) = self
+                .lock()
+                .peers
+                .get_mut(&peer)
+                .filter(|p| p.owner == owner)
+            {
+                p.route = route;
+            }
             if cloud.is_none() {
                 link.multiplex(&self.lock().trust, true);
             }
@@ -261,6 +288,7 @@ impl Home {
         if let Some(old) = s.peers.remove(&peer) {
             old.conn.close(1, b"replaced");
             for r in s.runs.values_mut() {
+                r.swarm.leave(old.owner);
                 r.release(old.owner);
             }
         }
@@ -280,6 +308,8 @@ impl Home {
                 hits: 0,
                 input: 0,
                 last_scene: None,
+                route: None,
+                peer_bytes: 0,
             },
         );
         Ok(true)
@@ -295,8 +325,8 @@ impl Home {
         if lane.state != "idle" {
             return Ok(None);
         }
-        // Advance past each selected logical session. Staging reserves no
-        // units, so a cold or stalled worker never holds back the local lane.
+        // Only indexed tracks reserve their physical slice during staging.
+        // Ordinary cold workers don't hold back the local lane.
         for _ in 0..s.order.len() {
             let id = s.order.pop_front().context("missing run")?;
             s.order.push_back(id);
@@ -313,7 +343,11 @@ impl Home {
             let lane = &s.peers[&peer];
             let (path, rtt) = lane.conn.path();
             let relay = path != "direct";
-            let missing = if lane.last_scene == Some(r.bundle.manifest.sha256) {
+            let warm = lane.last_scene == Some(r.bundle.digest);
+            let missing = if let Some(index) = &r.slices {
+                let units = r.scheduler.next_slice(owner, r.lanes(&s));
+                index.estimate(warm, units, r.bundle.manifest.len)
+            } else if warm {
                 0
             } else {
                 r.bundle.manifest.len
@@ -331,7 +365,9 @@ impl Home {
                 }));
                 continue;
             }
-            let offer = Offer {
+            let mut offer = Offer {
+                reserved: None,
+                slices: r.slices.clone(),
                 calibrate: r.direct.is_none()
                     && !self.exact(cohort, r.spec.recipe.device)
                     && r.spec.calibration != ba_protocol::farm::Calibration::Off,
@@ -349,9 +385,26 @@ impl Home {
                 peer,
                 profile: cohort.profile,
             };
+            let route = lane.route.clone();
+            if offer.slices.is_some() {
+                let lanes = r.lanes(&s);
+                let run = s.runs.get_mut(&id).context("missing run")?;
+                let Some(lease) =
+                    run.pull(owner, cohort.device, offer.calibrate, lanes, self.now())?
+                else {
+                    continue;
+                };
+                offer.reserved = Some(lease);
+            }
+            if let Some(route) = route {
+                s.runs.get_mut(&id).unwrap().swarm.join(owner, route);
+            }
             let p = s.peers.get_mut(&peer).context("fenced")?;
             // The offer owns this connection until Release. It isn't a
             // free warming lane while staging or waiting for a reference.
+            if let Some(lease) = &offer.reserved {
+                p.leased = lease.units.iter().map(|u| u.frame).collect();
+            }
             p.state = "staging";
             p.reason = None;
             p.refusal = None;
@@ -366,14 +419,13 @@ impl Home {
         loop {
             let changed = self.0.changed.notified();
             if ready == Some(true)
-                && let Some(offer) = self.select(peer, owner, cohort)?
+                && let Some(mut offer) = self.select(peer, owner, cohort)?
             {
-                let work = self.offer(link, &offer);
                 let cancelled = offer.cancel.clone();
                 let stopped = tokio::select! {
                     biased;
                     _=cancelled.cancelled()=>true,
-                    res=work=>{
+                    res=self.offer(link,&mut offer)=>{
                         if let Err(err) = res {
                             if err.is::<crate::transfer::RelayBudget>() {
                                 // Fence the partially consumed credit exchange and
@@ -474,17 +526,92 @@ impl Home {
         ensure!(
             self.allowed(s, o.peer, o.owner, r)
                 && r.bundle.digest == o.source
-                && r.bundle.manifest.sha256 == o.bundle.manifest.sha256
+                && Arc::ptr_eq(&r.bundle.scene, &o.bundle.scene)
                 && s.peers[&o.peer].cohort.device == o.bundle.manifest.recipe.device,
             "unauthorized"
         );
         Ok(())
     }
 
-    async fn offer(&self, link: &mut Link, o: &Offer) -> Result<()> {
+    async fn offer(&self, link: &mut Link, o: &mut Offer) -> Result<()> {
+        // Only indexed tracks require an up-front reservation. Reissue a
+        // fresh immutable projection for every physical slice (also probes).
+        let Some(index) = o.slices.clone() else {
+            return self.stage_and_lease(link, o, None).await;
+        };
+        let lease = o.reserved.take().context("unreserved slice")?;
+        let attempt = lease.attempt;
+        let units = lease.units.clone();
+        let source = o.bundle.clone();
+        let budget = Duration::from_millis(crate::transfer::staging_ms(source.manifest.len).into());
+        let projection = tokio::task::spawn_blocking(move || index.project(&source, &units));
+        o.bundle = transfer_with_renewal(
+            async {
+                tokio::select! {
+                    result=projection=>result?,
+                    _=link.conn.closed()=>bail!("disconnected"),
+                }
+            },
+            || self.renew(o, attempt),
+            budget,
+        )
+        .await?;
+        self.stage_and_lease(link, o, Some(lease)).await
+    }
+
+    async fn grant(&self, link: &Link, o: &Offer) -> Result<bool> {
+        if link.conn.alpn() != crate::wire::SWARM_ALPN {
+            return Ok(false);
+        }
+        let wait = {
+            let s = self.lock();
+            let run = s.runs.get(&o.scope.run).context("run closed")?;
+            s.peers.iter().any(|(id, p)| {
+                p.route.is_some() && p.state == "idle" && self.allowed(&s, *id, p.owner, run)
+            })
+        };
+        if wait {
+            // Bound rendezvous; never wait for an unavailable or yielding lane.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut s = self.lock();
+        self.authorize(&s, o)?;
+        let run = &s.runs[&o.scope.run];
+        if run.swarm.participants.len() < 2
+            || !run
+                .swarm
+                .participants
+                .iter()
+                .all(|(owner, addr)| self.allowed(&s, addr.id, *owner, run))
+        {
+            return Ok(false);
+        }
+        let producer = run
+            .swarm
+            .participants
+            .values()
+            .find(|a| s.peers[&a.id].last_scene == Some(o.source))
+            .map(|a| a.id);
+        let manifest = crate::swarm::SeedManifest {
+            chunks: &o.bundle.manifest.chunks,
+            shared: o.bundle.view.as_ref().map(|v| v.shared),
+            producer,
+        };
+        let key = s.trust.key();
+        let run = s.runs.get_mut(&o.scope.run).unwrap();
+        run.swarm.send(link, run.id, o.owner, manifest, &key)
+    }
+
+    async fn stage_and_lease(
+        &self,
+        link: &mut Link,
+        o: &Offer,
+        mut reserved: Option<Lease>,
+    ) -> Result<()> {
         let Scope { run, offer, .. } = o.scope;
         let bundle = &o.bundle;
         self.authorize(&self.lock(), o)?;
+        let swarm = self.grant(link, o).await?;
         link.send(Message::Offer {
             run,
             offer,
@@ -499,17 +626,20 @@ impl Home {
             relay_bytes: o.relay.clone(),
             ..Default::default()
         };
-        if !timeout(
-            Duration::from_millis(crate::transfer::staging_ms(bundle.manifest.len).into()),
-            self.prepare(link, o, &mut traffic),
-        )
-        .await??
-        {
+        let budget = Duration::from_millis(crate::transfer::staging_ms(bundle.manifest.len).into());
+        let prepare = self.prepare(link, o, &mut traffic, swarm);
+        let prepared = if let Some(lease) = &reserved {
+            transfer_with_renewal(prepare, || self.renew(o, lease.attempt), budget).await?
+        } else {
+            timeout(budget, prepare).await??
+        };
+        if !prepared {
             return Ok(());
         }
         if o.calibrate {
             // The home always renders ordinal zero. Keep its immutable
             // receipt as the reference for the candidate profile's first unit.
+            let mut beat = tokio::time::interval(BEAT);
             loop {
                 let changed = self.0.changed.notified();
                 {
@@ -524,13 +654,20 @@ impl Home {
                 }
                 tokio::select! {
                     _ = changed => (),
+                    _ = beat.tick(), if reserved.is_some()=> {
+                        if let Some(lease)=&reserved { self.renew(o,lease.attempt)?; }
+                    }
                     _ = link.conn.closed() => bail!("peer disconnected before calibration"),
                 }
             }
         }
         loop {
-            let Some(lease) = self.take(o)? else {
-                return Ok(());
+            let lease = match reserved.take() {
+                Some(lease) => lease,
+                None => match self.take(o)? {
+                    Some(lease) => lease,
+                    None => return Ok(()),
+                },
             };
             link.send(Message::Lease {
                 run,
@@ -566,7 +703,7 @@ impl Home {
                 p.leased.clear();
             }
             // A new offer gives another waiting run an opportunity.
-            if s.order.len() > 1 {
+            if s.order.len() > 1 || o.slices.is_some() {
                 return Ok(());
             }
         }
@@ -646,6 +783,12 @@ impl Home {
         self.authorize(&self.lock(), o)?;
         match kind {
             Kind::Manifest if index == 0 => Ok(&o.bundle.descriptor),
+            Kind::Input if o.bundle.view.is_some() => o
+                .bundle
+                .view
+                .as_ref()
+                .unwrap()
+                .leaf(o.bundle.scene.as_ref().as_ref(), index as usize),
             Kind::Input => o
                 .bundle
                 .manifest
@@ -654,7 +797,7 @@ impl Home {
         }
     }
 
-    fn prepared(&self, o: &Offer, input: u64, misses: u64) -> Result<()> {
+    fn prepared(&self, o: &Offer, input: u64, misses: u64, peers: u64) -> Result<()> {
         let mut s = self.lock();
         self.authorize(&s, o)?;
         let hits = o
@@ -662,18 +805,33 @@ impl Home {
             .manifest
             .len
             .checked_sub(misses)
+            .and_then(|n| n.checked_sub(peers))
             .context("invalid inventory")?;
         let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
-        r.input += input;
+        r.peer_bytes += peers;
+        if let Some(view) = &o.bundle.view {
+            r.sample_bytes += view.sample_bytes;
+            r.max_sample_bytes = r.max_sample_bytes.max(view.sample_bytes);
+        }
         r.hits += hits;
         let p = s.peers.get_mut(&o.peer).context("peer gone")?;
         p.input += input;
+        p.peer_bytes += peers;
         p.hits += hits;
-        p.last_scene = Some(o.bundle.manifest.sha256);
+        // All projections of one source share the blend, indexes and
+        // linked masters. Private samples are still priced per lease.
+        p.last_scene = Some(o.source);
         Ok(())
     }
 
-    async fn prepare(&self, link: &mut Link, o: &Offer, traffic: &mut Traffic) -> Result<bool> {
+    async fn prepare(
+        &self,
+        link: &mut Link,
+        o: &Offer,
+        traffic: &mut Traffic,
+        swarm: bool,
+    ) -> Result<bool> {
+        let mut peer_bytes = None;
         let mut descriptor = false;
         let mut sent = BTreeSet::new();
         let mut misses = 0;
@@ -704,12 +862,23 @@ impl Home {
                     traffic
                         .send_window(link, o.scope, kind, seq, &indices, |index| {
                             let data = self.input(o, kind, index)?;
+                            // Charge submitted bulk payload even if the peer vanishes before Prepared.
+                            self.lock()
+                                .runs
+                                .get_mut(&o.scope.run)
+                                .context("closed")?
+                                .input += data.len() as u64;
                             if kind == Kind::Input {
                                 misses += data.len() as u64;
                             }
                             Ok(data)
                         })
                         .await?;
+                }
+                Message::PeerBytes { offer, bytes }
+                    if swarm && descriptor && offer == o.scope.offer && peer_bytes.is_none() =>
+                {
+                    peer_bytes = Some(bytes);
                 }
                 Message::Prepared {
                     offer,
@@ -720,7 +889,7 @@ impl Home {
                     && manifest_sha256 == o.bundle.digest
                     && observed_profile == o.profile =>
                 {
-                    self.prepared(o, traffic.input, misses)?;
+                    self.prepared(o, traffic.input, misses, peer_bytes.unwrap_or_default())?;
                     return Ok(true);
                 }
                 Message::Capacity {
@@ -885,7 +1054,7 @@ async fn transfer_with_renewal<T>(
     loop {
         tokio::select! {
             biased;
-            _=tokio::time::sleep_until(deadline)=>bail!("result transfer timeout"),
+            _=tokio::time::sleep_until(deadline)=>bail!("transfer timeout"),
             _=beat.tick()=>renew()?,
             result=&mut work=>return result,
         }

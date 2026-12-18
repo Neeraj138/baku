@@ -115,9 +115,33 @@ struct Policy {
     loopback: bool,
     device: Option<String>,
     max_scene_bytes: Option<u64>,
+    cache_budget_gb: Option<u64>,
 }
 
 impl Policy {
+    fn cache_config(
+        &self,
+        override_gb: Option<std::ffi::OsString>,
+    ) -> Result<ba_farm::store::Config> {
+        let mut config = ba_farm::store::Config::default();
+        let gb = override_gb
+            .map(|v| {
+                v.to_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .context("invalid BAKU_FARM_CACHE_GB")
+            })
+            .transpose()?
+            .or(self.cache_budget_gb);
+        if let Some(gb) = gb {
+            ensure!(
+                (1..=2048).contains(&gb),
+                "farm cache budget must be 1..=2048 GiB"
+            );
+            config.budget = gb << 30;
+        }
+        Ok(config)
+    }
+
     fn load(dir: &Path) -> Result<Self> {
         let path = dir.join("farm-policy.json");
         match fs::File::open(&path) {
@@ -481,6 +505,7 @@ fn worker_launcher(
         pool: Default::default(),
         exe: std::env::current_exe()?.canonicalize()?,
         ready: Default::default(),
+        reaping: Default::default(),
         demand: farm::demand_file(root)?,
         config,
         state: state.to_owned(),
@@ -502,12 +527,13 @@ async fn bind_worker(
     #[cfg(not(windows))]
     let runtime_bytes = 0;
     let device = launcher.device;
-    Ok(Worker::bind(
+    Ok(Worker::bind_with_cache(
         trust,
         policy.network(),
         cache,
         launcher::cohort(device, policy.mixed(device))?,
         launcher,
+        policy.cache_config(std::env::var_os("BAKU_FARM_CACHE_GB"))?,
     )
     .await?
     .with_runtime_bytes(runtime_bytes)
@@ -674,10 +700,7 @@ impl Broker {
             .policy
             .watch_service(self.root.clone(), worker.session_peers())?;
         let endpoint = worker.endpoint();
-        let _router = reads
-            .clone()
-            .register(ba_farm::iroh::protocol::Router::builder(endpoint.clone()))
-            .spawn();
+        let router = reads.clone().register(worker.seed_router()).spawn();
         reads.proxy(endpoint, self.policy.peer_names.clone())?;
         self.upgrade.running.publish(&self.root, false)?;
         respond_ready(self.activate)?;
@@ -818,7 +841,10 @@ impl Broker {
             // before removing the store for the revoked trust domain.
             let _ = tokio::time::timeout(Duration::from_secs(5), attempts.join_next()).await;
         }
+        attempts.shutdown().await;
+        let stopped = router.shutdown().await;
         worker.shutdown().await?;
+        stopped?;
         if revoked {
             purge_cache()?;
         }
@@ -920,6 +946,7 @@ fn ephemeral() -> Result<()> {
             _ = &mut parent => return Ok(()),
             bound = bind_worker(trust, &policy, cache.path().to_owned(), launcher) => bound.context("cannot initialize worker network, driver or runtime profile")?,
         };
+        let router = worker.seed_router().spawn();
         let result = tokio::select! {
             _ = parent => Ok(()),
             result = async {
@@ -934,7 +961,9 @@ fn ephemeral() -> Result<()> {
                 }
             } => result,
         };
-        tokio::time::timeout(Duration::from_secs(3), worker.shutdown()).await.context("worker shutdown timeout")?.context("worker shutdown failed")?;
+        let stopped=router.shutdown().await;
+        worker.shutdown().await.context("worker shutdown failed")?;
+        stopped?;
         result
     });
     rt.shutdown_timeout(Duration::from_secs(2));
@@ -1139,6 +1168,17 @@ pub fn entry() -> Result<()> {
         }
         _ => bail!("invalid farm mode"),
     }
+}
+
+#[test]
+fn worker_cache_budget_has_a_bounded_environment_override() -> Result<()> {
+    let policy: Policy = serde_json::from_str(r#"{"cache_budget_gb":7}"#)?;
+    assert_eq!(policy.cache_config(None)?.budget, 7 << 30);
+    assert_eq!(policy.cache_config(Some("15".into()))?.budget, 15 << 30);
+    for invalid in ["", "-1", "0", "2049", "1.5"] {
+        assert!(policy.cache_config(Some(invalid.into())).is_err());
+    }
+    Ok(())
 }
 
 #[test]

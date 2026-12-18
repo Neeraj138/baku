@@ -39,8 +39,10 @@ fn stride(len: u64) -> u32 {
 /// Keep the v1 stride for existing payloads, then grow the leaf table
 /// once the largest wire leaf is reached.
 const MAX_FIXED_CHUNKS: usize = (MAX_DATA / CHUNK_SIZE as u64) as usize;
-// One short tail per external file, the scene, and the bounded index.
-const MAX_TAILS: usize = ba_protocol::farm::linked::MAX_FILES + 2;
+// Leave space for independent fluid sample tails even at the linked file
+// limit. 68 bytes per maximal encoded leaf plus fixed descriptor fields.
+pub(crate) const MAX_TAILS: usize = ba_protocol::farm::linked::MAX_FILES + 4096;
+const _: () = assert!(MAX_CHUNKS * 68 + 256 <= MAX_DESCRIPTOR);
 pub const MAX_CHUNKS: usize = MAX_FIXED_CHUNKS + MAX_TAILS;
 
 /// Maximum described byte string.
@@ -52,6 +54,7 @@ pub const MAX_DESCRIPTOR: usize = 2 << 20;
 /// Bumped whenever the descriptor layout or chunking rule changes.
 const VERSION: u8 = 1;
 const FILE_LEAVES: u8 = 2;
+const SLICED: u8 = 3;
 
 /// Domain separation for [`Manifest::recipe_hash`].
 const RECIPE_DOMAIN: &[u8] = b"baku/recipe/1";
@@ -112,6 +115,8 @@ pub struct Manifest {
     /// Derived only after validating the bounded table. Never on the wire.
     #[serde(skip)]
     offsets: Option<Vec<usize>>,
+    #[serde(skip)]
+    sliced: bool,
     /// Total assembled length in bytes.
     pub len: u64,
     /// SHA-256 of the assembled bytes.
@@ -122,7 +127,7 @@ pub struct Manifest {
 
 impl Manifest {
     pub(crate) fn file_leaves(&self) -> bool {
-        self.offsets.is_some()
+        self.offsets.is_some() && !self.sliced
     }
 
     /// The launcher's extraction decision must agree with the disk quota
@@ -133,6 +138,26 @@ impl Manifest {
         }
         Ok(())
     }
+    pub(crate) fn projected(
+        chunks: Vec<Chunk>,
+        len: u64,
+        sha256: Hash,
+        recipe: Recipe,
+        linked: bool,
+    ) -> Result<Self> {
+        let mut m = Self {
+            chunks,
+            len,
+            sha256,
+            recipe,
+            offsets: Some(vec![]),
+            sliced: !linked,
+        };
+        m.structure()?;
+        m.index();
+        Ok(m)
+    }
+
     /// Freeze exactly these bytes for this recipe.
     pub fn from_bytes(data: &[u8], recipe: Recipe) -> Result<Self> {
         if data.is_empty() {
@@ -163,6 +188,7 @@ impl Manifest {
             );
         }
         let mut manifest = Self {
+            sliced: false,
             offsets: linked.map(|_| vec![]),
             chunks,
             len: data.len() as u64,
@@ -196,7 +222,9 @@ impl Manifest {
             bail!("manifest descriptor is {size} bytes (max {MAX_DESCRIPTOR})");
         }
         let mut out = Vec::with_capacity(size);
-        out.push(if self.offsets.is_some() {
+        out.push(if self.sliced {
+            SLICED
+        } else if self.file_leaves() {
             FILE_LEAVES
         } else {
             VERSION
@@ -220,7 +248,7 @@ impl Manifest {
         let Some((version, body)) = data.split_first() else {
             bail!("empty manifest descriptor");
         };
-        if !matches!(*version, VERSION | FILE_LEAVES) {
+        if !matches!(*version, VERSION | FILE_LEAVES | SLICED) {
             bail!("unsupported manifest version {version}");
         }
         let (count, _) = postcard::take_from_bytes::<u32>(body)?;
@@ -228,7 +256,8 @@ impl Manifest {
             bail!("invalid descriptor chunk count");
         }
         let mut manifest: Self = postcard::from_bytes(body).context("decode manifest")?;
-        if *version == FILE_LEAVES {
+        if *version != VERSION {
+            manifest.sliced = *version == SLICED;
             manifest.offsets = Some(vec![]);
         }
         manifest.structure()?;
@@ -305,7 +334,7 @@ impl Manifest {
         }
         if self.len > MAX_DATA
             || self.chunks.len() > MAX_CHUNKS
-            || (!self.file_leaves() && self.chunks.len() > MAX_FIXED_CHUNKS)
+            || (self.offsets.is_none() && self.chunks.len() > MAX_FIXED_CHUNKS)
         {
             bail!(
                 "manifest has {} chunks (max {MAX_CHUNKS})",
@@ -332,7 +361,7 @@ impl Manifest {
             if self.offsets.is_none() && index + 1 < self.chunks.len() && chunk.len != stride {
                 bail!("chunk {index} is short before the final chunk");
             }
-            if self.file_leaves() && chunk.len < CHUNK_SIZE {
+            if self.offsets.is_some() && chunk.len < CHUNK_SIZE {
                 tails += 1;
                 if tails > MAX_TAILS {
                     bail!("too many short file leaves");
@@ -481,7 +510,7 @@ mod tests {
         assert!(Manifest::decode(b"").is_err());
 
         let mut wrong_version = encoded.clone();
-        wrong_version[0] = FILE_LEAVES + 1;
+        wrong_version[0] = SLICED + 1;
         assert!(Manifest::decode(&wrong_version).is_err());
 
         assert!(Manifest::decode(&vec![0u8; MAX_DESCRIPTOR + 1]).is_err());
@@ -585,6 +614,7 @@ mod tests {
                 })
                 .collect();
             let manifest = Manifest {
+                sliced: false,
                 offsets: None,
                 chunks,
                 len,
@@ -598,7 +628,10 @@ mod tests {
                 decoded.bounds(decoded.chunks.len() as u32 - 1).unwrap().1 as u64,
                 len
             );
-            assert!(crate::worker::capacity(len, None, 100 << 30, 0).is_none());
+            assert!(
+                crate::worker::capacity(len, None, 100 << 30, 0, crate::store::DEFAULT_BUDGET)
+                    .is_none()
+            );
             assert!(crate::transfer::staging_ms(len) > 120_000);
         }
     }
@@ -613,6 +646,7 @@ mod tests {
             })
             .collect();
         let manifest = Manifest {
+            sliced: false,
             offsets: None,
             chunks,
             len: MAX_DATA,
@@ -637,6 +671,7 @@ mod tests {
             len: 0,
             sha256: [0; 32],
             recipe: recipe(8),
+            sliced: false,
             offsets: Some(vec![]),
         };
         m.chunks.extend(vec![leaf(17); MAX_TAILS]);
