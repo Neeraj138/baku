@@ -127,11 +127,12 @@ Actions, slots, keys
   render.frame({frame}) alone and render.sequence use the value of the last evaluation.
 
 Append from a library .blend
+  Across shots, save each shot then D.libraries.load('//../../assets/hero.blend', {collections:['Hero'], link:true, override:true}).
+  Animate the rig and its shape-key controls per shot. Edit the master once; reopen shots to pick up changes.
   D.libraries.load(LIB, {assets_only: true}) lists assets and .catalogs; with no 2nd arg it dumps
   every data-block; empty or flag-only selectors throw. Not bpy.ops.wm.append.
-  const got = D.libraries.load(LIB, {collections: ['Hero']});
-  C.scene.collection.children.link(got.collections[0]);   // nothing is instantiated for you
-  {link: true, override: true} links and returns an editable override already in the scene;
+  const got = D.libraries.load(LIB, {collections: ['Hero']});   // independent copy
+  C.scene.collection.children.link(got.collections[0]);
   not_in_scene names what stayed in the file only.
   D.libraries.catalog(asset, 'cast/ada') sets a catalog; D.libraries.catalog(asset) reads it
   (null when unmarked).
@@ -380,7 +381,7 @@ farm
   mean channel difference <= 2 and p99.99 <= 32 (8-bit). strict uses max <= 32 instead;
   off skips comparison for trusted fleets. See ba status → farm.jobs[].calibration.
   External Baku Fluid and OpenVDB sequences travel with the scene (see physics).
-  Pack other external assets; stills, previews and bakes stay local.
+  Set BAKU_FARM_ASSET_ROOT to the project directory before starting ba to share // libraries and their assets.
   Rent workers (local CLI only): read docs/cloud-farm.md. Choose a dedicated capped account
   with auto-recharge off, a tested sandbox host and the same signed Baku release. Enable
   {"relay":true} in the home's farm-policy.json before broker startup (isolated tests: loopback).

@@ -394,6 +394,11 @@ fn run(
             }
         }
         if let Some(index) = soft {
+            if ob.opt("library")?.is_some() || mods[index].boolean("is_override_data")? {
+                return Err(format!(
+                    "{name}: add a shot SOFT_BODY modifier on an editable object override"
+                ));
+            }
             if options.preserve_bakes && mods[index].ptr("point_cache")?.boolean("is_baked")? {
                 return Err(format!(
                     "{name}: overwrite=false protects the native point cache; select an unbaked input"
@@ -447,9 +452,13 @@ fn run(
     )?;
     let live = colliders.live_targets(solids.iter().map(|g| g.1))?;
     for ob in presentation {
-        if !live.needs(ob)? && !ob.boolean("hide_viewport")? {
-            guard.hidden.push(ob);
+        if ob.opt("library")?.is_none()
+            && ob.opt("override_library")?.is_none()
+            && !live.needs(ob)?
+            && !ob.boolean("hide_viewport")?
+        {
             ob.set_bool("hide_viewport", true)?;
+            guard.hidden.push(ob);
         }
     }
     let preflight = colliders.needs_admission();

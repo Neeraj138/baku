@@ -534,7 +534,12 @@ impl Dependencies {
                 Some(actual) if !hash.is_empty() && actual != *hash => "changed_library",
                 _ => continue,
             };
-            issues.push(json!({"shot":shot,"path":path,"reason":reason,"fix_hint":"Restore the linked library and reopen the shot."}));
+            let hint = if reason == "changed_library" {
+                "Reopen the shot and render its complete sequence with the updated master."
+            } else {
+                "Restore the linked library and reopen the shot."
+            };
+            issues.push(json!({"shot":shot,"path":path,"reason":reason,"fix_hint":hint}));
         }
         for cache in &self.caches {
             let mut missing = Vec::new();
@@ -891,6 +896,46 @@ impl Scene {
     }
 
     fn inspect(&self, index: &Index, loaded: Option<&str>, live: Option<&Inputs>) -> Result<Value> {
+        self.inspect_with_libraries(index, loaded, live, None)
+    }
+
+    /// A new render uses the master's load-time identity, while edit verify
+    /// compares the last delivery to disk. Never replace the latter with
+    /// whatever happens to be on disk at the end of a render.
+    pub fn check_render(
+        &self,
+        loaded: Option<&str>,
+        live: &Inputs,
+        receipts: &BTreeMap<PathBuf, Option<String>>,
+    ) -> Result<Value> {
+        let _guard = lock(&self.project)?;
+        let hashes = self.loaded_libraries(live, receipts)?;
+        self.inspect_with_libraries(&read(&self.project)?, loaded, Some(live), Some(&hashes))
+    }
+
+    fn loaded_libraries(
+        &self,
+        live: &Inputs,
+        receipts: &BTreeMap<PathBuf, Option<String>>,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut hashes = BTreeMap::new();
+        for path in &live.libraries {
+            let name = local_name(&self.project, path)?;
+            let hash=receipts.get(path).and_then(Option::as_ref).with_context(|| {
+                format!("missing or unverified linked library {name}; restore it and reopen the shot")
+            })?;
+            hashes.insert(name, hash.clone());
+        }
+        Ok(hashes)
+    }
+
+    fn inspect_with_libraries(
+        &self,
+        index: &Index,
+        loaded: Option<&str>,
+        live: Option<&Inputs>,
+        loaded_libraries: Option<&BTreeMap<String, String>>,
+    ) -> Result<Value> {
         let actual = digest(&self.project, &self.name)?;
         let mut result = json!({"shot":self.shot,"blake3":actual});
         let slot = index.get(&self.shot);
@@ -937,7 +982,12 @@ impl Scene {
             let mut deps = Dependencies::capture(&self.project, inputs, false)?;
             if let Some(source) = pin {
                 deps.retain_pins(&source.dependencies);
-                deps.libraries.extend(source.dependencies.libraries.clone());
+                if loaded_libraries.is_none() {
+                    deps.libraries.extend(source.dependencies.libraries.clone());
+                }
+            }
+            if let Some(hashes) = loaded_libraries {
+                deps.libraries.clone_from(hashes);
             }
             deps.warnings(&self.project, &self.shot, None)
         } else {
@@ -1021,6 +1071,41 @@ impl Scene {
                 "source changed during render"
             );
             self.record(&mut index, inputs, false)?;
+        }
+        Ok(())
+    }
+
+    /// A verified full sequence can advance its library receipt, never the
+    /// scene, its history, or any fluid recipe. Partial previews cannot
+    /// certify an earlier delivery against a new master.
+    pub fn refresh_libraries(
+        &self,
+        inputs: &Inputs,
+        hash: &str,
+        receipts: &BTreeMap<PathBuf, Option<String>>,
+    ) -> Result<()> {
+        let _guard = lock(&self.project)?;
+        let mut index = read(&self.project)?;
+        let pin = &mut index
+            .get_mut(&self.shot)
+            .context("lost canonical shot")?
+            .current;
+        ensure!(
+            pin.path == self.name
+                && pin.blake3 == hash
+                && digest(&self.project, &self.name)? == hash,
+            "shot changed during render"
+        );
+        let hashes = self.loaded_libraries(inputs, receipts)?;
+        if hashes != pin.dependencies.libraries {
+            for (name, expected) in &hashes {
+                ensure!(
+                    digest(&self.project, name)? == *expected,
+                    "library changed during render: {name}"
+                );
+            }
+            pin.dependencies.libraries = hashes;
+            write(&self.project, &index)?;
         }
         Ok(())
     }

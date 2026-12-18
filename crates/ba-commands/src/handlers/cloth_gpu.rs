@@ -114,7 +114,7 @@ struct Restore {
     subframe: f32,
     flags: Vec<(R, bool, bool, bool)>,
     created: Vec<R>,
-    originals: Vec<(R, R, bool)>,
+    originals: Vec<(R, R, Option<bool>)>,
     hidden: Vec<R>,
     done: bool,
 }
@@ -132,7 +132,9 @@ impl Restore {
             if !commit && let Err(e) = ob.set_ptr("data", Some(data)) {
                 errors.push(e)
             }
-            if let Err(e) = data.set_bool("use_fake_user", commit || keep) {
+            if let Some(keep) = keep
+                && let Err(e) = data.set_bool("use_fake_user", commit || keep)
+            {
                 errors.push(e)
             }
         }
@@ -239,11 +241,27 @@ impl Mesh {
     ) -> Result<()> {
         let ob = self.object;
         let source = ob.ptr("data")?;
-        if source.opt("shape_keys")?.is_some() || source.int("users")? > 1 {
+        // Playback keys belong to the shot. An override object can still
+        // point directly at the library's single-user, read-only mesh.
+        let shared = source.opt("library")?.is_some() || source.opt("override_library")?.is_some();
+        if shared || source.opt("shape_keys")?.is_some() || source.int("users")? > 1 {
             let copy = source.call("copy", &[])?;
-            guard
-                .originals
-                .push((ob, source, source.boolean("use_fake_user")?));
+            // ID.copy of an override retains its reference. Give only the
+            // playback mesh local ownership; the original rig drives the shot.
+            let copy = if copy.opt("override_library")?.is_some() {
+                copy.call("make_local", &[])?
+            } else {
+                copy
+            };
+            guard.originals.push((
+                ob,
+                source,
+                if !shared {
+                    Some(source.boolean("use_fake_user")?)
+                } else {
+                    None
+                },
+            ));
             ob.set_ptr("data", Some(copy))?;
             if copy.opt("shape_keys")?.is_some() {
                 ob.invoke("shape_key_clear")?;
@@ -428,6 +446,11 @@ fn run(
             }
         }
         if let Some(index) = cloth {
+            if ob.opt("library")?.is_some() || mods[index].boolean("is_override_data")? {
+                return Err(format!(
+                    "{name}: add a shot CLOTH modifier on an editable object override"
+                ));
+            }
             if options.preserve_bakes && mods[index].ptr("point_cache")?.boolean("is_baked")? {
                 return Err(format!(
                     "{name}: overwrite=false protects the native point cache; select an unbaked input"
@@ -489,9 +512,13 @@ fn run(
     )?;
     let live = bodies.live_targets(garments.iter().map(|g| g.1))?;
     for ob in presentation {
-        if !live.needs(ob)? && !ob.boolean("hide_viewport")? {
-            guard.hidden.push(ob);
+        if ob.opt("library")?.is_none()
+            && ob.opt("override_library")?.is_none()
+            && !live.needs(ob)?
+            && !ob.boolean("hide_viewport")?
+        {
             ob.set_bool("hide_viewport", true)?;
+            guard.hidden.push(ob);
         }
     }
     let preflight = bodies.needs_admission();

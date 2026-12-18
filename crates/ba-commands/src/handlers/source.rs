@@ -35,28 +35,27 @@ pub(super) fn local(
     crate::render_export::fluids::Local::discover(engine).map_err(error)
 }
 
-fn library_path(lib: R, base: &Path, depth: usize) -> Result<PathBuf, String> {
-    if depth > 32 {
-        return Err("circular library chain".into());
-    }
-    let raw = lib.string("filepath")?;
-    if let Some(parent) = lib.opt("parent")? {
-        let owner = library_path(parent, base, depth + 1)?;
-        return Ok(owner
-            .parent()
-            .unwrap_or(base)
-            .join(raw.trim_start_matches("//")));
-    }
-    Ok(base.join(raw.trim_start_matches("//")))
-}
-
 fn inputs(path: &Path, requested: Option<&[i32]>) -> Result<Inputs, String> {
     let _handles = Handles::acquire()?;
     let mut inputs = Inputs::default();
     let base = path.parent().ok_or("missing scene directory")?;
-    for lib in R::data()?.ptr("libraries")?.items()? {
+    // Save-as-copy remaps Library.filepath only in the file it writes.
+    // Live RNA still uses Main's original directory, including while
+    // validating a save and after publishing a post.save milestone.
+    let data = R::data()?;
+    let live = data.string("filepath")?;
+    let owner = if live.is_empty() {
+        path
+    } else {
+        Path::new(&live)
+    };
+    let mut r = crate::eligibility::Rna::default();
+    for lib in data.ptr("libraries")?.items()? {
         if lib.opt("packed_file")?.is_none() {
-            inputs.libraries.push(library_path(lib, base, 0)?);
+            let file = crate::render_inputs::library_file(&mut r, lib.0, owner)?;
+            if !crate::render_inputs::bundled_brush(&file) {
+                inputs.libraries.push(file);
+            }
         }
     }
     let scene = R::context()?.ptr("scene")?;
@@ -170,7 +169,7 @@ fn enforce(scene: &Scene, report: &Value, render: Option<BakePolicy>) -> Result<
             if reason.contains("bfluid") {
                 return policy != BakePolicy::Blocking;
             }
-            scene.strict || reason != "changed_library"
+            true
         })
     {
         return Err(error(format!(
@@ -260,7 +259,7 @@ fn active(ctx: &CommandContext<'_>) -> (PathBuf, Option<String>) {
 }
 
 pub(super) fn before_save(
-    ctx: &CommandContext<'_>,
+    ctx: &mut CommandContext<'_>,
     path: &Path,
 ) -> Result<Option<(Save, PathBuf)>, CommandError> {
     if let Some(canonical) = &ctx.state.access.stale {
@@ -278,6 +277,8 @@ pub(super) fn before_save(
     let Some(scene) = Scene::find(path).map_err(error)? else {
         return Ok(None);
     };
+    ctx.state.inputs.refresh_libraries(ctx.engine)?;
+    ctx.state.inputs.verify_libraries()?;
     let dest = scene.path();
     let (origin, hash) = active(ctx);
     let save = scene
@@ -333,6 +334,7 @@ pub(super) struct Render {
     scene: Scene,
     inputs: Inputs,
     report: Value,
+    receipts: std::collections::BTreeMap<PathBuf, Option<String>>,
 }
 
 impl Render {
@@ -346,7 +348,11 @@ impl Render {
             return Ok(None);
         };
         let inputs = inputs(&scene.path(), Some(&frames(ctx.engine)?)).map_err(error)?;
-        let mut report = scene.check(hash.as_deref(), Some(&inputs)).map_err(error)?;
+        let receipts = ctx.state.inputs.library_receipts().clone();
+        let mut report = scene
+            .check_render(hash.as_deref(), &inputs, &receipts)
+            .map_err(error)?;
+
         let policy = BakePolicy::from(params);
         if policy == BakePolicy::Disabled
             && let Some(warnings) = report["source_warnings"].as_array_mut()
@@ -363,10 +369,9 @@ impl Render {
             && !ctx.state.access.read_only
             && report.get("stale_scene").is_none()
             && let Some(warnings) = report["source_warnings"].as_array()
-            && !warnings.iter().any(|w| {
-                w["reason"] == "missing_library"
-                    || (scene.strict && w["reason"] == "changed_library")
-            })
+            && !warnings
+                .iter()
+                .any(|w| w["reason"] == "missing_library" || w["reason"] == "changed_library")
         {
             let mut baked = vec![];
             let dirs: BTreeSet<_> = warnings
@@ -412,7 +417,9 @@ impl Render {
                 baked.push(json!({"cache_dir":dir,"frames":end,"elapsed_ms":start.elapsed().as_millis(),"bytes":result["gpu_fluid"]["bfluid"]["bytes"]}));
             }
             if !baked.is_empty() {
-                report = scene.check(hash.as_deref(), Some(&inputs)).map_err(error)?;
+                report = scene
+                    .check_render(hash.as_deref(), &inputs, &receipts)
+                    .map_err(error)?;
                 report["auto_baked"] = json!(baked);
             }
         }
@@ -432,22 +439,31 @@ impl Render {
         Ok(Some(Self {
             read_only: ctx.state.access.read_only,
             policy,
+            receipts,
             scene,
             inputs,
             report,
         }))
     }
 
-    pub(super) fn finish(self, result: &mut Value) -> Result<(), CommandError> {
+    pub(super) fn finish(self, result: &mut Value, complete: bool) -> Result<(), CommandError> {
         let hash = self.report["blake3"].as_str().unwrap_or_default();
-        if !self.read_only && self.report.get("stale_scene").is_none() {
-            self.scene.rendered(&self.inputs, hash).map_err(error)?;
-        }
         let current = self
             .scene
-            .check(Some(hash), Some(&self.inputs))
+            .check_render(Some(hash), &self.inputs, &self.receipts)
             .map_err(error)?;
         enforce(&self.scene, &current, Some(self.policy))?;
+        if !self.read_only
+            && self.report.get("stale_scene").is_none()
+            && current.get("stale_scene").is_none()
+        {
+            self.scene.rendered(&self.inputs, hash).map_err(error)?;
+            if complete && !self.inputs.libraries.is_empty() {
+                self.scene
+                    .refresh_libraries(&self.inputs, hash, &self.receipts)
+                    .map_err(error)?;
+            }
+        }
         attach(result, self.report);
         attach(result, current);
         Ok(())

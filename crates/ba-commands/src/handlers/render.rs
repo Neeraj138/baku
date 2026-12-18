@@ -4648,7 +4648,10 @@ fn shot_tile_keys(
         crate::render_export::eligible(eng).map_err(str::to_owned)?;
         crate::shots::tile_key(&("baku/render/1", render_device_report(eng, "CYCLES", None).0))
     } else {
-        crate::shots::external_files_stamp(eng)
+        crate::shots::tile_key(&(
+            crate::shots::external_files_stamp(eng),
+            ctx.state.inputs.library_receipts(),
+        ))
     };
     let keys = plan
         .tiles
@@ -5635,12 +5638,18 @@ fn dispatch(
     local: crate::HandlerFn,
 ) -> Result<Value, CommandError> {
     use crate::render_executor::Operation;
-    let source =
-        if ctx.state.render_replica || (matches!(op, Operation::Sheet) && !p["images"].is_null()) {
-            None
-        } else {
-            super::source::Render::before(ctx, p, |eng| source_frames(eng, p, op))?
-        };
+    let author =
+        !ctx.state.render_replica && !(matches!(op, Operation::Sheet) && !p["images"].is_null());
+    let source = if author {
+        ctx.state.inputs.refresh_libraries(ctx.engine)?;
+        let source = super::source::Render::before(ctx, p, |eng| source_frames(eng, p, op))?;
+        if source.is_none() {
+            ctx.state.inputs.verify_libraries()?;
+        }
+        source
+    } else {
+        None
+    };
     // Lock a project delivery before dispatch (including GPU/farm work).
     // Only the author, after publication and strict warning checks, seals it.
     let delivery = match op {
@@ -5664,8 +5673,20 @@ fn dispatch(
     } else {
         dispatch_render(ctx, p, op, local)?
     };
+    if author && source.is_none() {
+        ctx.state.inputs.verify_libraries()?;
+    }
     if let Some(source) = source {
-        source.finish(&mut result)?;
+        let complete = matches!(op, Operation::Sequence)
+            && !ctx.state.dirty
+            && p["frame_step"].as_i64().unwrap_or(1) == 1
+            && p["frame_start"]
+                .as_i64()
+                .is_none_or(|n| Some(n as i32) == rna_i32(ctx.engine, "scene.frame_start"))
+            && p["frame_end"]
+                .as_i64()
+                .is_none_or(|n| Some(n as i32) == rna_i32(ctx.engine, "scene.frame_end"));
+        source.finish(&mut result, complete)?;
     }
     if delivery.is_some() {
         let degraded =

@@ -25,6 +25,9 @@ const MAX_DIR_ENTRIES: usize = 8192;
 
 #[derive(Debug, Default, Clone)]
 pub struct Inputs {
+    /// A warm renderer can reuse already-loaded linked IDs. Size and mtime
+    /// alone cannot prove that it would see the same master on a cold open.
+    libraries: BTreeMap<PathBuf, Option<String>>,
     /// Ordinary inputs by path: images sharing one file cost one stamp.
     /// A path without a load-time stamp is unverified.
     files: BTreeMap<PathBuf, State>,
@@ -256,6 +259,9 @@ impl InputSnapshot {
     }
 
     pub(crate) fn restore(mut self) -> Result<Inputs, CommandError> {
+        if self.inputs.sequences.is_empty() {
+            return Ok(self.inputs);
+        }
         let mut original = std::mem::take(&mut self.inputs.sequences);
         for (name, uid) in Self::sequence_ids()? {
             if let Some(old) = self.names.get(&name)
@@ -270,19 +276,23 @@ impl InputSnapshot {
 
 impl Inputs {
     #[cfg(feature = "script")]
-    pub(crate) fn checkpoint_sequences(&self) -> Result<Option<InputSnapshot>, CommandError> {
-        if self.sequences.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(InputSnapshot {
+    pub(crate) fn checkpoint(&self) -> Result<InputSnapshot, CommandError> {
+        // Even an empty preimage matters: the failed program can be the
+        // first command to load a file into this session.
+        Ok(InputSnapshot {
             inputs: self.clone(),
-            names: InputSnapshot::sequence_ids()?,
-        }))
+            names: if self.sequences.is_empty() {
+                BTreeMap::new()
+            } else {
+                InputSnapshot::sequence_ids()?
+            },
+        })
     }
 
     /// Only the load boundary can introduce a verified path. A later
     /// scan sees file names, but cannot know which bytes Blender read.
     pub fn rebase(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
+        self.libraries.clear();
         self.files.clear();
         self.sequences.clear();
         self.imported(eng)
@@ -392,7 +402,30 @@ impl Inputs {
         inputs.verify_render()
     }
 
+    /// Library paths may be edited directly through RNA. Reconcile them even
+    /// for CPU renders and warm mirrors, without walking every mesh modifier.
+    pub(crate) fn refresh_libraries(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
+        let blend = PathBuf::from(eng.file_path());
+        let found = crate::mirror::with_scope(|| scan_libraries(&blend).map_err(invalid))?;
+        self.adopt_libraries(found.libraries, Boundary::Refresh);
+        Ok(())
+    }
+
+    fn adopt_libraries(&mut self, paths: BTreeSet<PathBuf>, boundary: Boundary) {
+        self.libraries.retain(|path, _| paths.contains(path));
+        for path in paths {
+            self.libraries.entry(path.clone()).or_insert_with(|| {
+                if boundary == Boundary::Import {
+                    library_hash(&path)
+                } else {
+                    None
+                }
+            });
+        }
+    }
+
     fn adopt(&mut self, blend: PathBuf, mut found: Found, boundary: Boundary) {
+        self.adopt_libraries(found.libraries, boundary);
         let mut sequences = BTreeMap::new();
         for image in found.numbered {
             let receipt = if boundary == Boundary::Reload(image.uid)
@@ -496,6 +529,35 @@ impl Inputs {
         }
     }
 
+    pub(crate) fn library_receipts(&self) -> &BTreeMap<PathBuf, Option<String>> {
+        &self.libraries
+    }
+
+    pub(crate) fn verify_libraries(&self) -> Result<(), CommandError> {
+        for (path, before) in &self.libraries {
+            let label = self
+                .labels
+                .get(path)
+                .map(String::as_str)
+                .unwrap_or("linked library");
+            let Some(hash) = before else {
+                return Err(input_error(
+                    label,
+                    path,
+                    "missing or unverified linked library",
+                ));
+            };
+            if library_hash(path).as_ref() != Some(hash) {
+                return Err(input_error(
+                    label,
+                    path,
+                    "linked library changed or missing; reopen the shot",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify(&self) -> Result<(), CommandError> {
         if let Some(e) = &self.inspection_error {
             return Err(invalid(e));
@@ -576,6 +638,7 @@ struct NumberedImage {
 
 #[derive(Default)]
 struct Found {
+    libraries: BTreeSet<PathBuf>,
     numbered: Vec<NumberedImage>,
     image_ids: BTreeMap<String, i64>,
     files: Vec<(String, PathBuf)>,
@@ -607,7 +670,7 @@ fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
 // Blender implicitly links these on mode changes, outside any file-load
 // operator. Trust only regular files shipped beside the loaded Blender binary,
 // never a project library with a matching basename or a redirected leaf.
-fn bundled_brush(path: &Path) -> bool {
+pub(crate) fn bundled_brush(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
         return false;
     };
@@ -638,23 +701,38 @@ fn bundled_brush(path: &Path) -> bool {
         && actual.is_file()
 }
 
-fn scan_except(
-    blend: &Path,
-    inputs: &Inputs,
-    targets: &serde_json::Value,
-) -> Result<Found, String> {
+fn library_hash(path: &Path) -> Option<String> {
+    match file_rollback::stamp(path).ok()? {
+        file_rollback::Stamp::File { hash, .. } => Some(hash),
+        file_rollback::Stamp::Absent => None,
+    }
+}
+
+fn scan_libraries(blend: &Path) -> Result<Found, String> {
     let data = rna::root(0).map_err(|e| e.message)?;
     let mut r = Rna::default();
     let mut found = Found::default();
     for library in r.items(data, "libraries")? {
         if r.pointer(library, "packed_file")?.is_none() {
             let label = format!("library {}", r.text(library, "name")?);
-            let path = library_file(&mut r, library, blend, 0)?;
+            let path = library_file(&mut r, library, blend)?;
             if !bundled_brush(&path) {
+                found.libraries.insert(path.clone());
                 found.file(&label, path);
             }
         }
     }
+    Ok(found)
+}
+
+fn scan_except(
+    blend: &Path,
+    inputs: &Inputs,
+    targets: &serde_json::Value,
+) -> Result<Found, String> {
+    let mut found = scan_libraries(blend)?;
+    let data = rna::root(0).map_err(|e| e.message)?;
+    let mut r = Rna::default();
     for image in r.items(data, "images")? {
         let name = r.text(image, "name_full")?;
         let label = format!("image {name}");
@@ -1021,18 +1099,50 @@ fn origin(r: &mut Rna, id: f64, blend: &Path) -> Result<Option<PathBuf>, String>
     if r.pointer(lib, "packed_file")?.is_some() {
         return Ok(None);
     }
-    library_file(r, lib, blend, 0).map(Some)
+    library_file(r, lib, blend).map(Some)
 }
 
-fn library_file(r: &mut Rna, library: f64, blend: &Path, depth: usize) -> Result<PathBuf, String> {
-    if depth > 64 {
-        return Err("library chain too deep".into());
+/// Blender exposes the loaded dependency closure, not necessarily a tree:
+/// a direct link can also be used by several indirect libraries. Resolve
+/// owner-relative edges in order and stop on repeated library identities.
+pub(crate) fn library_chain(r: &mut Rna, library: f64) -> Result<Vec<String>, String> {
+    library_owners(library, |lib| {
+        Ok((
+            r.int(lib, "session_uid")?,
+            r.text(lib, "filepath")?,
+            r.pointer(lib, "parent")?,
+        ))
+    })
+}
+
+/// Resolve ownership without retaining evaluated RNA handles or opening files.
+pub fn library_owners<T>(
+    mut library: T,
+    mut read: impl FnMut(T) -> Result<(i64, String, Option<T>), String>,
+) -> Result<Vec<String>, String> {
+    let mut visited = BTreeSet::new();
+    let mut chain = Vec::new();
+    loop {
+        let (uid, raw, owner) = read(library)?;
+        if !visited.insert(uid) || visited.len() > 256 {
+            return Err(format!(
+                "circular or excessively deep library chain at {raw}"
+            ));
+        }
+        chain.push(raw);
+        let Some(owner) = owner else {
+            break;
+        };
+        library = owner;
     }
-    let base = match r.pointer(library, "parent")? {
-        Some(parent) => library_file(r, parent, blend, depth + 1)?,
-        None => blend.to_owned(),
-    };
-    file(&r.text(library, "filepath")?, &base)
+    chain.reverse();
+    Ok(chain)
+}
+
+pub(crate) fn library_file(r: &mut Rna, library: f64, blend: &Path) -> Result<PathBuf, String> {
+    library_chain(r, library)?
+        .into_iter()
+        .try_fold(blend.to_owned(), |base, raw| file(&raw, &base))
 }
 
 /// The files a name can read: the numbered frames it names plus the existing

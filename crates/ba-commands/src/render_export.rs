@@ -18,7 +18,8 @@
 //!
 //! The accepted subset is deliberately small: a Cycles scene whose images are
 //! packed or cleanly generated, whose other dependencies are packed, whose
-//! objects are in Object/Pose mode, with no library overrides, no
+//! objects are in Object/Pose mode, with library overrides only in
+//! rooted bundles, no
 //! simulation or bake caches, no sequencer, no external OSL or IES, no
 //! compositor File Output, and only simple (non-Python) drivers. A stale
 //! Render Result/Viewer image is allowed only while nothing references it,
@@ -31,9 +32,12 @@
 
 use crate::eligibility::Rna;
 use blender_sys::{BlenderEngine, rna};
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 pub mod fluids;
+mod linked;
+pub use linked::resolve as resolve_linked;
 
 /// Biggest exact copy the broker accepts. A larger scene keeps the ordinary
 /// local path; it is never truncated or split.
@@ -133,7 +137,7 @@ const SEAL_NAME: &str = ".sealed.blend";
 /// is [`ASSET_OUTSIDE_ROOT`], because granting a root is an operator decision
 /// and is never inferred from the scene.
 pub fn eligible(engine: &BlenderEngine) -> Result<(), &'static str> {
-    eligible_rooted(engine, None, &[])
+    eligible_rooted(engine, None, &[]).map(drop)
 }
 
 /// The same check after a restricted open, when the child's materialized bundle
@@ -148,14 +152,14 @@ pub fn eligible_in_root(engine: &BlenderEngine, root: &Path) -> Result<(), &'sta
     if !narrow_root(root) {
         return Err(ASSET_OUTSIDE_ROOT);
     }
-    eligible_rooted(engine, Some(root), &[])
+    eligible_rooted(engine, Some(root), &[]).map(drop)
 }
 
 fn eligible_rooted(
     engine: &BlenderEngine,
     root: Option<&Path>,
     volumes: &[&str],
-) -> Result<(), &'static str> {
+) -> Result<BTreeSet<PathBuf>, &'static str> {
     if crate::eligibility::process_state_changed() {
         return Err(PROCESS_STATE);
     }
@@ -163,8 +167,9 @@ fn eligible_rooted(
         return Err(RENDER_RUNNING);
     }
     let blend = PathBuf::from(engine.file_path());
-    let mut unused_ocean_paths = scoped(|| inspect(&blend, root, volumes))?;
-    if root.is_none() {
+    let mut assets = BTreeSet::new();
+    let mut unused_ocean_paths = scoped(|| inspect(&blend, root, volumes, &mut assets))?;
+    {
         // Follow the typed checks with the shim's live BPath walk. It skips
         // packed data, expands owner-relative paths and catches path fields
         // a new Blender version might add before this adapter knows them.
@@ -179,12 +184,14 @@ fn eligible_rooted(
                 .position(|p| p == Path::new(&path))
             {
                 unused_ocean_paths.swap_remove(i);
-            } else if volumes.is_empty() || !path.to_ascii_lowercase().ends_with(".vdb") {
+            } else if !assets.contains(&crate::normalize_path(Path::new(&path)))
+                && (volumes.is_empty() || !path.to_ascii_lowercase().ends_with(".vdb"))
+            {
                 return Err(ASSET_OUTSIDE_ROOT);
             }
         }
     }
-    Ok(())
+    Ok(assets)
 }
 
 /// Take one exact copy of the scene and return its bytes.
@@ -193,7 +200,7 @@ fn eligible_rooted(
 /// save writes `.sealed.blend` inside a fresh private subdirectory, maps
 /// it read-only and removes the staging name; no output, frame or movie is ever
 /// written. The copy is uncompressed and byte-for-byte what
-/// `BlenderEngine::file_save_exact` writes.
+/// `BlenderEngine::file_save_exact` writes, followed by any authorized linked assets.
 ///
 /// The live scene is not changed: identity (scene, frame, object count,
 /// camera, filepath and the effective render state) is captured before and
@@ -206,18 +213,14 @@ fn eligible_rooted(
 /// `eval::flush`) so the copy holds the values the author sees. This function
 /// starts no render, reserves no device and writes no output.
 pub fn seal(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
-    exact(engine, scratch, &[])
+    let plan = linked::Plan::capture(engine, &[])?;
+    plan.seal(exact(engine, scratch)?, scratch)
 }
 
-fn exact(
-    engine: &BlenderEngine,
-    scratch: &Path,
-    volumes: &[&str],
-) -> Result<memmap2::Mmap, &'static str> {
+fn exact(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
     if !scratch.is_absolute() || scratch.file_name().is_none() {
         return Err(LOCAL_ONLY);
     }
-    eligible_rooted(engine, None, volumes)?;
     let before = fingerprint(engine)?;
     let dir = tempfile::tempdir_in(scratch).map_err(|_| "export_open_failed")?;
     let path = dir.path().join(SEAL_NAME);
@@ -274,17 +277,18 @@ fn inspect(
     blend: &Path,
     root: Option<&Path>,
     volumes: &[&str],
+    assets: &mut BTreeSet<PathBuf>,
 ) -> Result<Vec<PathBuf>, &'static str> {
     let data = rna::root(0).map_err(|_| LOCAL_ONLY)?;
     let mut r = Rna::default();
-    if r.has_override(data).closed()? {
+    if root.is_none() && r.has_override(data).closed()? {
         return Err(LIBRARY_OVERRIDE);
     }
     check_ids(&mut r, data)?;
-    check_libraries(&mut r, data, blend, root)?;
-    check_images(&mut r, data, blend, root)?;
-    check_media(&mut r, data, blend, root, volumes)?;
-    let unused_ocean_paths = check_objects(&mut r, data, blend)?;
+    check_libraries(&mut r, data, blend, root, assets)?;
+    check_images(&mut r, data, blend, root, assets)?;
+    check_media(&mut r, data, blend, root, volumes, assets)?;
+    let unused_ocean_paths = check_objects(&mut r, data, blend, root, assets)?;
     check_scenes(&mut r, data, blend, root)?;
     check_node_trees(&mut r, data, blend, root)?;
     Ok(unused_ocean_paths)
@@ -348,13 +352,17 @@ fn check_libraries(
     data: f64,
     blend: &Path,
     root: Option<&Path>,
+    assets: &mut BTreeSet<PathBuf>,
 ) -> Result<(), &'static str> {
     for library in r.items(data, "libraries").closed()? {
         match packed(r, library)? {
             Packed::Present => return Err(LOCAL_ONLY),
             Packed::Empty => return Err(MISSING_DATA),
             Packed::None => {
-                library_base(r, library, blend, root)?;
+                if r.flag(library, "is_missing").closed()? {
+                    return Err(MISSING_DATA);
+                }
+                assets.insert(library_base(r, library, blend, root)?);
             }
         }
     }
@@ -367,30 +375,12 @@ fn library_base(
     blend: &Path,
     root: Option<&Path>,
 ) -> Result<PathBuf, &'static str> {
-    fn walk(
-        r: &mut Rna,
-        library: f64,
-        blend: &Path,
-        root: Option<&Path>,
-        depth: usize,
-    ) -> Result<PathBuf, &'static str> {
-        if depth > 64 {
-            return Err(LOCAL_ONLY);
-        }
-        let base = match r.optional_pointer(library, "parent").closed()? {
-            Some(parent) => walk(r, parent, blend, root, depth + 1)?,
-            None => blend.to_owned(),
-        };
-        match packed(r, library)? {
-            Packed::Present => Err(LOCAL_ONLY),
-            Packed::Empty => Err(MISSING_DATA),
-            Packed::None => {
-                let raw = r.text(library, "filepath").closed()?;
-                resolve_checked(&raw, &base, root)
-            }
-        }
-    }
-    walk(r, library, blend, root, 0)
+    crate::render_inputs::library_chain(r, library)
+        .closed()?
+        .into_iter()
+        .try_fold(blend.to_owned(), |base, raw| {
+            linked::resolve(&raw, &base, root)
+        })
 }
 
 fn id_base(
@@ -469,6 +459,7 @@ fn check_images(
     data: f64,
     blend: &Path,
     root: Option<&Path>,
+    assets: &mut BTreeSet<PathBuf>,
 ) -> Result<(), &'static str> {
     for image in r.items(data, "images").closed()? {
         let source = r.text(image, "source").closed()?;
@@ -514,7 +505,7 @@ fn check_images(
                 Packed::None => {
                     let base = id_base(r, image, blend, root)?;
                     let raw = r.text(image, "filepath").closed()?;
-                    resolve_checked(&raw, &base, root)?;
+                    assets.insert(linked::resolve(&raw, &base, root)?);
                 }
             },
             // An unknown image source is never guessed to be self-contained.
@@ -530,6 +521,7 @@ fn check_media(
     blend: &Path,
     root: Option<&Path>,
     volumes: &[&str],
+    assets: &mut BTreeSet<PathBuf>,
 ) -> Result<(), &'static str> {
     for font in r.optional_items(data, "fonts").closed()? {
         let raw = r
@@ -539,14 +531,14 @@ fn check_media(
         if raw.is_empty() || raw == "<builtin>" {
             continue;
         }
-        check_file(r, font, &raw, blend, root)?;
+        check_file(r, font, &raw, blend, root, assets)?;
     }
     for sound in r.optional_items(data, "sounds").closed()? {
         let raw = r
             .optional_text(sound, "filepath")
             .closed()?
             .unwrap_or_default();
-        check_file(r, sound, &raw, blend, root)?;
+        check_file(r, sound, &raw, blend, root, assets)?;
     }
     for volume in r.optional_items(data, "volumes").closed()? {
         let raw = r
@@ -567,7 +559,7 @@ fn check_media(
             .optional_flag(volume, "is_sequence")
             .closed()?
             .unwrap_or(false);
-        check_file(r, volume, &raw, blend, root)?;
+        check_file(r, volume, &raw, blend, root, assets)?;
         if sequence {
             return Err(MEDIA);
         }
@@ -591,11 +583,37 @@ fn check_media(
         }
         return Err(MEDIA);
     }
-    // A cache file is external simulation/cache data by definition.
-    if !r.optional_items(data, "cache_files").closed()?.is_empty() {
-        return Err(CACHE);
+    for cache in r.optional_items(data, "cache_files").closed()? {
+        if root.is_none()
+            || r.flag(cache, "is_sequence").closed()?
+            || !r.optional_items(cache, "layers").closed()?.is_empty()
+        {
+            return Err(CACHE);
+        }
+        let raw = r.text(cache, "filepath").closed()?;
+        // A USD stage can reference sublayers, clips, payloads and textures
+        // invisible to Blender's BPath traversal. Only seal single-file ABC.
+        if !standalone_cache(&raw) {
+            return Err(CACHE);
+        }
+        let base = id_base(r, cache, blend, root)?;
+        assets.insert(linked::resolve(&raw, &base, root)?);
     }
     Ok(())
+}
+
+fn standalone_cache(raw: &str) -> bool {
+    Path::new(raw)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("abc"))
+}
+
+#[test]
+fn composition_stages_are_not_standalone_caches() {
+    for ext in ["usd", "usda", "usdc", "usdz", "USD", "unknown"] {
+        assert!(!standalone_cache(&format!("//props/floor.{ext}")));
+    }
+    assert!(standalone_cache("//props/floor.ABC"));
 }
 
 fn check_file(
@@ -604,13 +622,15 @@ fn check_file(
     raw: &str,
     blend: &Path,
     root: Option<&Path>,
+    assets: &mut BTreeSet<PathBuf>,
 ) -> Result<(), &'static str> {
     match packed(r, id)? {
         Packed::Present => Ok(()),
         Packed::Empty => Err(MISSING_DATA),
         Packed::None => {
             let base = id_base(r, id, blend, root)?;
-            resolve_checked(raw, &base, root).map(|_| ())
+            assets.insert(linked::resolve(raw, &base, root)?);
+            Ok(())
         }
     }
 }
@@ -619,7 +639,13 @@ fn object_mode_exportable(mode: &str) -> bool {
     matches!(mode, "OBJECT" | "POSE")
 }
 
-fn check_objects(r: &mut Rna, data: f64, blend: &Path) -> Result<Vec<PathBuf>, &'static str> {
+fn check_objects(
+    r: &mut Rna,
+    data: f64,
+    blend: &Path,
+    root: Option<&Path>,
+    assets: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>, &'static str> {
     let mut unused_ocean_paths = Vec::new();
     for object in r.items(data, "objects").closed()? {
         let mode = r
@@ -640,6 +666,19 @@ fn check_objects(r: &mut Rna, data: f64, blend: &Path) -> Result<Vec<PathBuf>, &
                     unused_ocean_paths.push(path);
                 }
                 continue;
+            }
+            if root.is_some() {
+                match kind.as_str() {
+                    "MESH_CACHE" => {
+                        let base = id_base(r, object, blend, root)?;
+                        let raw = r.text(modifier, "filepath").closed()?;
+                        assets.insert(linked::resolve(&raw, &base, root)?);
+                        continue;
+                    }
+                    // CacheFile IDs were validated by check_media.
+                    "MESH_SEQUENCE_CACHE" => continue,
+                    _ => (),
+                }
             }
             if crate::eligibility::is_simulation_modifier(&kind) {
                 return Err(SIMULATION);
