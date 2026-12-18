@@ -8,23 +8,15 @@
 //!   ~283 ms) and `eevee_full` (scene settings, 100% fidelity). Preview modes never touch
 //!   `use_shadows` / `use_raytracing`; toggling those on a warm EEVEE scene forces a ~3.3 s
 //!   shader recompile.
-//! - Raw pixels for stats, previews and contact-sheet tiling are obtained by rendering an
-//!   uncompressed `TARGA_RAW` still/sequence (the shim can write any Blender image format via
-//!   RNA when `png_compression < 0`) and decoding it in pure Rust. The final PNG is written by
-//!   the small pure-Rust encoder below, so no Python and no extra crates are involved.
-//! - `render.sequence` uses one explicit frame list per run. The request selects frames
-//!   without changing the scene range a driver or shader sees.
-//!
-// Possible future C entry points (not needed today; the current paths are pure Rust):
-// - `ba_render_result_pixels(filepath, out_rgba, out_width, out_height, out_bytes)` would
-//   return the in-memory RenderResult RGBA and remove the TARGA_RAW file round-trip used for
-//   stats, previews and contact-sheet tiles. Today that path is pure Rust and uses only
-//   ba_render_frame/ba_render_anim + a Rust TGA decoder.
-// Every operation in this file is implemented with ba_* C primitives (render/RNA/cycles
-// device) plus pure-Rust imaging; no Python is involved.
+//! - At 100% scale, stills and sheet tiles come straight from the render result. Only
+//!   the fallback still path needs a TARGA_RAW round trip.
+//! - Sequences preserve Blender's writer and all its metadata. Eligible frame lists
+//!   pipeline compression of the private staging files with subsequent frames.
 
 mod bloom;
+mod denoise;
 mod isolate;
+mod pipeline;
 pub(super) mod views;
 pub mod window;
 use super::render_console::{self, run_captured};
@@ -676,6 +668,12 @@ unsafe extern "C" fn on_timed_frame(
     user_data: *mut c_void,
 ) {
     FRAME_MARKS.with(|m| m.borrow_mut().push(Instant::now()));
+    if denoise::replayed(frames_done) {
+        if super::jobs::is_cancelled() {
+            BlenderEngine::render_cancel();
+        }
+        return;
+    }
     let (frames_done, total_frames, progress) = match PROGRESS_SPAN.get() {
         (written, total) if total > 0 => {
             // A retry can produce a second callback for a rejected write.
@@ -975,6 +973,85 @@ struct DeviceOverride<'a> {
     previous: String,
     /// scene.cycles.device as the scene had it, when this call changed it.
     scene_device: Option<String>,
+}
+
+/// Hold the CPU setting through frame evaluation: keys and drivers would
+/// otherwise be free to turn the compositor back on after GPU admission.
+struct CpuCompositor {
+    _handles: crate::handlers::asset::Handles,
+    render: crate::handlers::asset::rna::R,
+    previous: String,
+    muted: Vec<crate::handlers::asset::rna::R>,
+}
+
+impl CpuCompositor {
+    fn apply(eng: &BlenderEngine, engine: Option<&str>) -> Result<Option<Self>, CommandError> {
+        if eng.gpu_enabled()
+            && (cycles_uses_gpu(eng)
+                || !engine.map_or_else(
+                    || rna_str(eng, "scene.render.engine").as_deref() == Some("CYCLES"),
+                    |id| id == "CYCLES",
+                ))
+        {
+            return Ok(None);
+        }
+        Self::install().map_err(|err| {
+            CommandError::new(ErrorCode::BlenderError, format!("CPU compositor: {err}"))
+        })
+    }
+
+    fn install() -> Result<Option<Self>, String> {
+        use crate::handlers::asset::{Handles, action_fcurves, rna::R};
+        let handles = Handles::acquire()?;
+        let scene = R::context()?.ptr("scene")?;
+        if scene.opt("compositing_node_group")?.is_none() {
+            return Ok(None);
+        }
+        let render = scene.ptr("render")?;
+        let mut guard = Self {
+            _handles: handles,
+            render,
+            previous: render.string("compositor_device")?,
+            muted: Vec::new(),
+        };
+        if let Some(anim) = scene.opt("animation_data")? {
+            let mut curves = anim.ptr("drivers")?.items()?;
+            let mut sources = vec![anim];
+            for track in anim.ptr("nla_tracks")?.items()? {
+                sources.extend(track.ptr("strips")?.items()?);
+            }
+            for source in sources {
+                if let Some(action) = source.opt("action")? {
+                    curves.extend(
+                        action_fcurves(action, source.opt("action_slot")?).unwrap_or_default(),
+                    );
+                }
+            }
+            for curve in curves {
+                if curve.string("data_path")? == "render.compositor_device"
+                    && !curve.boolean("mute")?
+                {
+                    curve.set_bool("mute", true)?;
+                    guard.muted.push(curve);
+                }
+            }
+        }
+        if guard.previous != "CPU" {
+            render.set_str("compositor_device", "CPU")?;
+        }
+        Ok(Some(guard))
+    }
+}
+
+impl Drop for CpuCompositor {
+    fn drop(&mut self) {
+        if self.previous != "CPU" {
+            let _ = self.render.set_str("compositor_device", &self.previous);
+        }
+        for curve in self.muted.drain(..).rev() {
+            let _ = curve.set_bool("mute", false);
+        }
+    }
 }
 
 impl<'a> DeviceOverride<'a> {
@@ -1331,7 +1408,7 @@ fn render_frame_raw(
         png_compression,
         write_still: 1,
     };
-    retry_cold_metal(local_metal(eng, engine), || {
+    denoise::render(eng, engine, || {
         let mut res = BaRenderResult::default();
         let rc = unsafe { blender_sys::ba_render_frame(&opts, &mut res) };
         if rc != blender_sys::BA_OK {
@@ -1353,11 +1430,15 @@ fn render_sequence_run(
     [width, height, percentage, samples]: [i32; 4],
     stage: &Path,
     frame_cb: FrameCb,
+    uncached: bool,
 ) -> Result<(BaAnimResult, Vec<f64>), CommandError> {
     ensure_render_device(eng, None)?;
     let _guard = SceneFormatGuard::capture(eng);
     set_use_file_extension(eng, true)?;
     let c_pattern = cpath(&stage.join("frame_####"))?;
+    let pipeline = (uncached && frames.len() > 1 && frames[0] >= 0 && eng.gpu_enabled())
+        .then(|| pipeline::eligible(eng, width, height, percentage))
+        .flatten();
     let opts = BaAnimOpts {
         filepath_pattern: c_pattern.as_ptr(),
         engine: std::ptr::null(),
@@ -1369,22 +1450,33 @@ fn render_sequence_run(
         percentage,
         samples,
         simplify_subdiv: -1,
-        png_compression: PNG_COMPRESSION,
+        png_compression: if pipeline.is_some() {
+            0
+        } else {
+            PNG_COMPRESSION
+        },
     };
     let mut res = BaAnimResult::default();
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
     let start = Instant::now();
     // SAFETY: the pattern and bounded (MAX_SEQUENCE_FRAMES) frame slice
     // outlive this synchronous call. The callback uses thread-local marks.
-    let rc = unsafe {
+    let draw = |callback, data| unsafe {
         blender_sys::ba_render_frames(
             &opts,
             frames.as_ptr(),
             frames.len() as u32,
-            Some(frame_cb),
-            std::ptr::null_mut(),
+            Some(callback),
+            data,
             &mut res,
         )
+    };
+    let rc = match pipeline {
+        Some(size) => pipeline::run(stage, size, frame_cb, BlenderEngine::render_cancel, draw)?,
+        None => {
+            let mut draw = draw;
+            draw(frame_cb, std::ptr::null_mut())
+        }
     };
     let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     if rc != blender_sys::BA_OK {
@@ -1997,8 +2089,9 @@ fn render_frame_rgba(
 
     let temp = TempFile(unique_path(temp_dir, "ba-render"));
     let metal = local_metal(eng, engine);
+    let before = denoise::fallbacks();
     let pixels = (percentage == 100).then(|| {
-        retry_cold_metal(metal, || {
+        denoise::render(eng, engine, || {
             eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
                 .map_err(render_err)
         })
@@ -2011,8 +2104,12 @@ fn render_frame_rgba(
     }
     // A failed Metal render has already had its one eligible retry. A file
     // fallback here would give the same failing kernel another two attempts.
-    if metal && let Some(Err(error)) = pixels {
-        return Err(error);
+    if let Some(Err(error)) = pixels.as_ref()
+        && (metal
+            || before != denoise::fallbacks()
+            || render_console::is_out_of_memory(&error.message))
+    {
+        return Err(error.clone());
     }
     if let Some(Ok((rgba, res))) = pixels
         && res.width > 0
@@ -2078,7 +2175,7 @@ fn render_tiles(
     samples: i32,
     simplify_subdiv: i32,
 ) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
-    retry_cold_metal(local_metal(eng, engine), || {
+    denoise::render(eng, engine, || {
         render_tiles_cb(
             eng,
             engine,
@@ -2641,6 +2738,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         CameraOverride::apply(eng, params)?
     };
     let _bloom = bloom::Bloom::apply(params)?;
+    let _compositor = CpuCompositor::apply(eng, engine)?;
     let film = FilmOverride::apply(eng, params)?;
     let _wireframe = (preset == "wireframe")
         .then(super::wireframe::WireframeOverride::apply)
@@ -2668,6 +2766,13 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let mut exr_receipt = None;
     let border = window::border(eng);
     let crop = rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
+    let mut measured = None;
+    // Both native and Rust writers target a private sibling. Only publish
+    // after decoding, reference checks, preview preparation and style checks.
+    let temp = TempFile(unique_path(
+        out.parent().unwrap_or(Path::new(".")),
+        ".baku-render",
+    ));
     let (image, render_ms, bytes, encoded) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
@@ -2681,22 +2786,30 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             &ctx.state.scratch_dir,
         )?;
         super::gpu::release_slot();
-        let (bytes, png) = image.write_png(&out, channels)?;
+        // Measure the immutable render buffer while the encoder streams a
+        // sibling file. Nothing is published until the writer has joined.
+        let (bytes, png) = if image.width.max(image.height) > ba_imaging::MODEL_IMAGE_MAX_EDGE {
+            std::thread::scope(|scope| {
+                let writer = std::thread::Builder::new()
+                    .name("ba-png".into())
+                    .spawn_scoped(scope, || image.write_png(&temp.0, channels));
+                let Ok(writer) = writer else {
+                    return image.write_png(&temp.0, channels);
+                };
+                measured = Some(image.stats_json(channels));
+                writer
+                    .join()
+                    .map_err(|_| io_err("PNG writer panicked", ""))?
+            })
+        } else {
+            image.write_png(&temp.0, channels)
+        }
+        .map_err(|e| rebase_path_in_error(e, &temp.0, &out))?;
         (image, res.render_ms, bytes, png)
     } else {
         let guard = SceneFormatGuard::capture(eng);
         set_format(eng, &format)?;
         set_use_file_extension(eng, false)?;
-        // Render into a private file beside the target and publish it only after the frame — its
-        // Freestyle style modules included — succeeded. Blender's writer creates the file before
-        // the render's status is known, so rendering straight to `out` would overwrite an existing
-        // EXR or JPEG with an unstyleable image when a style module fails.
-        let staging = out
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| ctx.state.scratch_dir.clone());
-        let temp = TempFile(unique_path(&staging, ".baku-render"));
         let res = render_frame_raw(
             eng, engine, frame, width, height, percentage, samples, simplify, -1, &temp.0,
         )
@@ -2712,16 +2825,6 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
                     io_err(format!("EXR receipt: {e}"), "Check the render border.")
                 })?);
         }
-        ba_protocol::platform::replace_file(&temp.0, &out).map_err(|e| {
-            io_err(
-                format!(
-                    "Could not publish the rendered {} to {}: {e}",
-                    format,
-                    out.display()
-                ),
-                "Check that the output directory is writable and has free space.",
-            )
-        })?;
         // EXR is scene-linear. Read back the colour-managed display before
         // dropping the overrides; for JPEG measure the bytes Blender wrote.
         let display = if format == "OPEN_EXR" {
@@ -2743,10 +2846,10 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             )
         };
         if let Some(image) = display {
-            let bytes = std::fs::metadata(&out).map_err(missing)?.len();
+            let bytes = std::fs::metadata(&temp.0).map_err(missing)?.len();
             (image, res.render_ms, bytes, None)
         } else {
-            let jpeg = std::fs::read(&out).map_err(missing)?;
+            let jpeg = std::fs::read(&temp.0).map_err(missing)?;
             let (width, height, data) = ba_imaging::decode_rgba8(&jpeg)
                 .map_err(|e| io_err(format!("Could not read the render: {e}"), ""))?;
             (
@@ -2771,7 +2874,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         _ => channels,
     };
     let alpha = channels == ba_imaging::PngChannels::Rgba;
-    let stats = image.stats_json(channels)?;
+    let stats = measured.unwrap_or_else(|| image.stats_json(channels))?;
     let compared = reference
         .as_deref()
         .map(|path| {
@@ -2839,6 +2942,10 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         render_device_report(eng, &engine_name, params["device"].as_str());
     drop(_wireframe);
     drop(film);
+    // The view can own the RNA table shared by both compositor guards.
+    // Restore the temporary tree and its animation before closing that table.
+    drop(_compositor);
+    drop(_bloom);
     drop(camera);
     drop(view);
     drop(device);
@@ -2900,6 +3007,18 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     }
     // A style module that failed anywhere in this frame's render fails the command.
     check_freestyle(eng)?;
+    if super::jobs::is_cancelled() {
+        return Err(cancelled_render());
+    }
+    ba_protocol::platform::replace_file(&temp.0, &out).map_err(|e| {
+        io_err(
+            format!(
+                "Could not publish the rendered {format} to {}: {e}",
+                out.display()
+            ),
+            "Check that the output directory is writable and has free space.",
+        )
+    })?;
     dirs.commit();
     Ok(result)
 }
@@ -3076,6 +3195,7 @@ pub fn handle_contact_sheet(
     };
     // Held until the call ends: every tile renders on the requested device.
     let _device = DeviceOverride::apply(ctx, params, engine.as_deref(), &engine_source)?;
+    let _compositor = CpuCompositor::apply(eng, engine.as_deref())?;
     // The wireframe guard also owns RNA handles. Set it up last so it
     // restores them before the viewpoint's handle table closes.
     let view_camera = views.map(|_| ViewCamera::new(eng)).transpose()?;
@@ -3119,6 +3239,7 @@ pub fn handle_contact_sheet(
     let mut warnings: Vec<String> = Vec::new();
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
+    let fallback_start = denoise::fallbacks();
     #[cfg(feature = "farm")]
     let farm_render = if ctx.config.farm && views.is_none() && isolation.is_none() {
         farm::run_sheet(
@@ -3245,6 +3366,7 @@ pub fn handle_contact_sheet(
 
     let shot_images = match (&shot_plan, &mut shot_render) {
         (Some(plan), Some(sr)) => {
+            sr.check_denoiser(fallback_start, denoise::fallbacks());
             let images = finish_shot_tiles(
                 &mut ctx.state.shot_tiles,
                 plan,
@@ -4414,6 +4536,44 @@ struct ShotRender {
     isolated_cameras: Vec<String>,
 }
 
+impl ShotRender {
+    fn check_denoiser(&mut self, before: u64, after: u64) {
+        if before != after {
+            // Block both the immediate inserts and the settled-scene rekey.
+            self.keys.fill(None);
+            self.cache_off = Some("CPU denoising retry".into());
+        }
+    }
+}
+
+#[test]
+fn fallback_tiles_do_not_fill_gpu_keys() {
+    let mut sr = ShotRender {
+        keys: vec![Some(7)],
+        cached: vec![None],
+        missing_frames: vec![1],
+        cache_off: None,
+        digest_ms: 0.,
+        isolated_cameras: vec![],
+    };
+    sr.check_denoiser(0, 1);
+    let mut cache = crate::shots::TileCache::default();
+    let plan = ShotTilePlan {
+        shots: vec![],
+        tiles: vec![ShotTile { shot: 0, frame: 1 }],
+        per_shot: 1,
+    };
+    let image = RgbaImage {
+        width: 1,
+        height: 1,
+        data: vec![1, 2, 3, 255],
+    };
+    let tiles = finish_shot_tiles(&mut cache, &plan, &mut sr, &[1], &[image]).unwrap();
+    assert_eq!(tiles[0].1.data, [1, 2, 3, 255]);
+    assert!(cache.is_empty());
+    assert!(sr.cache_off.is_some());
+}
+
 /// Cache key of every tile of the plan in the scene's current state.
 fn shot_tile_keys(
     ctx: &CommandContext<'_>,
@@ -4992,6 +5152,7 @@ fn render_sequence(
     let _device = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
     // Install before farm staging and the frame-store digest so both see the rendered tree.
     let _bloom = bloom::Bloom::apply(params)?;
+    let _compositor = CpuCompositor::apply(eng, None)?;
 
     let engine_name = rna_str(eng, "scene.render.engine").unwrap_or_default();
     let or_scene = |value: i32, path: &str, default: i32| {
@@ -5110,6 +5271,9 @@ fn render_sequence(
     let mut chunk_intervals = Vec::new();
     let mut total_frames = 0;
     let span = ProgressSpan::of(frames.len() as i32);
+    // A Frozen proof can be repaired in singleton runs. Keep exactly the
+    // same native writer for every run in that proof and for farm units.
+    let uncached = cache.is_none();
     let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_frames::Provenance> {
         if super::jobs::is_cancelled() {
             return Err(cancelled_render().into());
@@ -5138,9 +5302,10 @@ fn render_sequence(
             _ => None,
         };
         let t0 = Instant::now();
+        let before = denoise::fallbacks();
         let (res, intervals) = console
             .chunk(run, step, || {
-                retry_cold_metal(local_metal(eng, None), || {
+                denoise::render(eng, None, || {
                     render_sequence_run(
                         eng,
                         run,
@@ -5148,6 +5313,7 @@ fn render_sequence(
                         [width, height, percentage, samples],
                         stage,
                         on_timed_frame,
+                        uncached,
                     )
                 })
             })
@@ -5184,7 +5350,12 @@ fn render_sequence(
                 std::fs::rename(src, dst)?;
             }
         }
-        Ok(ba_frames::Provenance::Exact)
+        Ok(if before == denoise::fallbacks() {
+            ba_frames::Provenance::Exact
+        } else {
+            // A CPU-denoised repair must never populate a GPU frame key.
+            ba_frames::Provenance::Mixed
+        })
     };
     let progress = |event: ba_frames::Event<'_>| -> anyhow::Result<()> {
         use super::jobs;

@@ -266,6 +266,33 @@ fn client_scenario(socket: &Path, root: &Path) {
     );
     assert!(pinned.get("device_fallback_reason").is_none());
 
+    // The stored compositor can be GPU even in a CPU-only author process.
+    // Native bloom must render without opening a device or rewriting this setting.
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code":"C.scene.render.compositor_device='GPU'; C.scene.keyframe_insert('render.compositor_device',{frame:1}); C.scene.cycles.use_denoising=true;"}),
+    );
+    let bloom = ok(
+        &mut stream,
+        "render.frame",
+        json!({"path":out, "width":32, "height":18, "samples":1, "device":"CPU", "bloom":true,
+            "view":{"location":[0,-5,2], "target":[0,0,1]}}),
+    );
+    assert_eq!(bloom["device"], "CPU");
+    let settings = ok(
+        &mut stream,
+        "script.run",
+        json!({"code":r#"
+            const s=C.scene;
+            const curves=s.animation_data.action.layers[0].strips[0].channelbags[0].fcurves;
+            const key=Array.from(curves).find(c=>c.data_path==='render.compositor_device');
+            return [s.render.compositor_device,s.cycles.is_property_set('denoising_use_gpu'),
+                s.compositing_node_group===null,D.node_groups.get('Baku Bloom')===null,key.mute];
+        "#}),
+    );
+    assert_eq!(settings["result"], json!(["GPU", false, true, true, false]));
+
     // Process GPU device observation exists only on Linux and macOS.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
