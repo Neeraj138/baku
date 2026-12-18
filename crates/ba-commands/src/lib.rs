@@ -9,6 +9,7 @@ pub mod eval;
 pub mod file_rollback;
 pub mod handlers;
 pub mod mirror;
+pub mod phases;
 pub mod render_bake;
 pub mod render_executor;
 #[cfg(feature = "farm")]
@@ -84,9 +85,17 @@ pub struct Admitted {
     cmd: String,
     /// Coerced to the spec's types, job-submission keys removed.
     params: Value,
+    queued_at: Option<std::time::Instant>,
 }
 
 impl Admitted {
+    /// Only daemon submissions join the actor queue. Direct dispatch, renderer replicas
+    /// and prevalidated script post steps never wait for that actor.
+    pub fn queued(mut self) -> Self {
+        self.queued_at = Some(std::time::Instant::now());
+        self
+    }
+
     pub fn cmd(&self) -> &str {
         &self.cmd
     }
@@ -184,6 +193,7 @@ impl HandlerRegistry {
         Ok(Admitted {
             cmd: cmd.to_string(),
             params,
+            queued_at: None,
         })
     }
 
@@ -266,7 +276,11 @@ impl HandlerRegistry {
             registered_commands: &self.names,
         };
         set_dirty_override(None);
+        let timing = ba_spec::specs::PHASE_COMMANDS
+            .contains(&cmd)
+            .then(phases::Scope::begin);
         let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
+        let clock = timing.map(phases::Scope::finish);
         if spec.writes_scene(&clean_params)
             && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none()))
         {
@@ -288,13 +302,16 @@ impl HandlerRegistry {
                 {
                     ctx.state.mirror.invalidate();
                 }
-                if matches!(
-                    cmd,
-                    "render.frame" | "render.sequence" | "render.contact_sheet"
-                ) && let Some(elapsed) = val.get_mut("elapsed_ms")
-                {
-                    let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    *elapsed = Value::from((ms * 100.0).round() / 100.0);
+                if let Some(clock) = clock {
+                    let now = std::time::Instant::now();
+                    let total = now.saturating_duration_since(started);
+                    if let Some(elapsed) = val.get_mut("elapsed_ms") {
+                        let ms = total.as_secs_f64() * 1000.0;
+                        *elapsed = Value::from((ms * 100.0).round() / 100.0);
+                    }
+                    let queued =
+                        started.saturating_duration_since(admitted.queued_at.unwrap_or(started));
+                    clock.report(&mut val, queued, total, now);
                 }
                 if render_executor::enabled() {
                     let sources = &mut ctx.state.inputs;

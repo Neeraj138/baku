@@ -100,13 +100,22 @@ pub const GPU_SLOT_COMMANDS: &[&str] = &[
     "script.run",
 ];
 
+/// Commands whose result says where its time went (`ba_commands::phases`).
+pub const PHASE_COMMANDS: &[&str] = &[
+    "spatial.clearance",
+    "render.frame",
+    "render.contact_sheet",
+    "render.sequence",
+];
+
 /// Add the optional renderer fields on just the commands that can return them.
 fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
     let inspect = matches!(
         spec.name.as_str(),
         "session.open" | "session.reset" | "session.save" | "snapshot.restore" | "asset.load"
     );
-    if !inspect && !GPU_SLOT_COMMANDS.contains(&spec.name.as_str()) {
+    let phases = PHASE_COMMANDS.contains(&spec.name.as_str());
+    if !inspect && !phases && !GPU_SLOT_COMMANDS.contains(&spec.name.as_str()) {
         return spec;
     }
     // The top-level properties, or each oneOf branch's.
@@ -126,6 +135,30 @@ fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
         else {
             continue;
         };
+        if phases {
+            for (key, description) in [
+                (
+                    "queue_wait_ms",
+                    "Session queue (before elapsed_ms) plus GPU admission. Compact sheets and sequences omit gpu_wait_ms under 1 ms but include it here.",
+                ),
+                (
+                    "eval_ms",
+                    "Setup outside execution and waits: flushing edits, renderer startup and sync, staging, frame seeks and mesh evaluation.",
+                ),
+                (
+                    "exec_ms",
+                    "Render through output (including Blender's internal render sync), image composition and encoding, or BVH measurement.",
+                ),
+            ] {
+                props.insert(
+                    key.into(),
+                    serde_json::json!({"type":"number","minimum":0,"description":description}),
+                );
+            }
+            if spec.name == "spatial.clearance" {
+                continue;
+            }
+        }
         if matches!(
             spec.name.as_str(),
             "session.open"

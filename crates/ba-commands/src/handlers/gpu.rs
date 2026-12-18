@@ -567,9 +567,11 @@ pub(super) fn wait_for_kernels() -> Result<(), CommandError> {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(wait);
+    let waited = start.elapsed();
+    crate::phases::wait(waited, true);
     SCOPE.with_borrow_mut(|scope| {
         if let Some(scope) = scope {
-            scope.kernel_compile += start.elapsed();
+            scope.kernel_compile += waited;
         }
     });
     cmd_jobs::stage("running");
@@ -735,7 +737,14 @@ pub(super) fn opportunistic_slot(config: &BaConfig) -> Result<Option<Admission>,
     }) {
         return Ok(None);
     }
-    settings(config, true).map(try_admission).transpose()
+    let slot = settings(config, true).map(try_admission).transpose();
+    // Even immediate fallback can wait on the admission lock.
+    match &slot {
+        Ok(Some(admission)) => crate::phases::wait(admission.waited, false),
+        Err(AcquireError::Cancelled { waited, .. }) => crate::phases::wait(*waited, false),
+        _ => {}
+    }
+    slot
 }
 
 fn try_admission(settings: Settings) -> Result<Admission, AcquireError> {
@@ -803,6 +812,7 @@ fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
         sample_while_held(Arc::downgrade(reservation), peak, settings.used);
     }
     HOLDS_RENDER_DATA.store(true, Ordering::SeqCst);
+    crate::phases::wait(admission.waited, false);
     SCOPE.with(|s| {
         if let Some(scope) = s.borrow_mut().as_mut() {
             scope.waited += admission.waited;
