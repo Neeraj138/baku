@@ -2,6 +2,7 @@
 //! All datablocks are ordinary Blender data; no frame handlers or shader scripts.
 
 pub(super) mod rain;
+mod receivers;
 
 use crate::handlers::asset::rna::{Arg, R};
 use ba_fluid_gpu::{

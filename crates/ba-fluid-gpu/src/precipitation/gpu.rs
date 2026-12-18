@@ -1,5 +1,7 @@
 //! Precipitation dispatch and receiver orchestration. Only export maps streaks.
-use super::{RainConfig, RainFrame, Streak, params::Params};
+use super::{
+    RainConfig, RainFrame, Streak, SurfaceSolver, basin::Basin, intersection, params::Params,
+};
 use crate::{
     FluidError, FluidResult,
     capillary::{entry, storage},
@@ -82,6 +84,11 @@ pub struct PrecipitationField {
     deposits: Buffer,
     totals: Buffer,
     water: Option<ShallowWaterSolver>,
+    basin: Option<Basin>,
+    twin: Option<ShallowWaterSolver>,
+    loop_start: Option<[Buffer; 2]>,
+    surface: Option<SurfaceSolver>,
+    hits: Buffer,
     film: Option<ThinFilmSolver>,
     last: u32,
     clock: Option<Clock>,
@@ -93,17 +100,35 @@ impl PrecipitationField {
         config.validate()?;
         let ctx = GpuContext::acquire()?;
         let device = &ctx.device;
-        let water = config
-            .shallow_water
-            .clone()
+        let water_config = config.water();
+        let params = Params::new(&config, water_config.as_ref());
+        let twin = if config.puddle.as_ref().is_some_and(|p| p.loop_frames > 0) {
+            water_config
+                .clone()
+                .map(|w| ShallowWaterSolver::new(ctx.clone(), w))
+                .transpose()?
+        } else {
+            None
+        };
+        let water = water_config
             .map(|c| ShallowWaterSolver::new(ctx.clone(), c))
+            .transpose()?;
+        let basin = config
+            .puddle
+            .as_ref()
+            .zip(water.as_ref())
+            .map(|(p, w)| Basin::new(&ctx, p, w))
             .transpose()?;
         let film = config
             .thin_film
             .clone()
             .map(|c| ThinFilmSolver::new(ctx.clone(), c))
             .transpose()?;
-        let params = Params::new(&config);
+        let surface = config
+            .surface_drops
+            .as_ref()
+            .map(|cfg| SurfaceSolver::new(ctx.clone(), cfg, config.seed))
+            .transpose()?;
         let buf = |name: &str, size: u64, usage: Usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(name),
@@ -131,15 +156,16 @@ impl PrecipitationField {
         ctx.queue
             .write_buffer(&canopy, 0, bytemuck::cast_slice(&roofs));
         let n = u64::from(config.drops);
+        let lanes = if config.show_streaks { 5 * n } else { 1 };
         let [x, y, u, v] = params.dims;
         let scratch = buf(
             "rain active lanes",
-            5 * n * size_of::<Streak>() as u64,
+            lanes * size_of::<Streak>() as u64,
             Usage::STORAGE,
         );
         let output = buf(
             "rain shutter exposures",
-            5 * n * size_of::<Streak>() as u64,
+            lanes * size_of::<Streak>() as u64,
             Usage::STORAGE | Usage::COPY_SRC,
         );
         let deposits = buf(
@@ -153,7 +179,27 @@ impl PrecipitationField {
             Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
         );
         let a = buf("rain empty water", 16, Usage::STORAGE);
-        let b = buf("rain empty film", 16, Usage::STORAGE);
+        // The raw film force and the two wrapped catchment slots are
+        // mutually exclusive. They occupy the same shader binding.
+        let hits = buf(
+            "rain surface hits",
+            if surface.is_some() { 32 * n } else { 16 },
+            Usage::STORAGE | Usage::COPY_DST,
+        );
+        let geometry = config
+            .surface_drops
+            .as_ref()
+            .map(intersection::geometry)
+            .unwrap_or_default();
+        let chart = buf(
+            "rain catchment",
+            geometry.len() as u64 * 16,
+            Usage::STORAGE | Usage::COPY_DST,
+        );
+        if !geometry.is_empty() {
+            ctx.queue
+                .write_buffer(&chart, 0, bytemuck::cast_slice(&geometry));
+        }
 
         let label = Some("rain");
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -174,6 +220,7 @@ impl PrecipitationField {
                 storage(5, false),
                 storage(6, false),
                 storage(7, false),
+                storage(8, true),
             ],
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -189,8 +236,9 @@ impl PrecipitationField {
                     5,
                     water.as_ref().map_or(&a, ShallowWaterSolver::rain_forcing),
                 ),
-                entry(6, film.as_ref().map_or(&b, ThinFilmSolver::rain_forcing)),
+                entry(6, film.as_ref().map_or(&hits, ThinFilmSolver::rain_forcing)),
                 entry(7, &totals),
+                entry(8, &chart),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -225,25 +273,43 @@ impl PrecipitationField {
             totals,
             water,
             film,
+            surface,
+            hits,
+            basin,
+            twin,
+            loop_start: None,
             last: 0,
             clock,
             timing: RainTiming::default(),
         })
     }
 
-    fn simulate(&mut self, frame: u32) -> FluidResult<()> {
+    fn dispatch(&mut self, frame: u32, render: bool, drive_twin: bool) {
         self.params.counts[2] = frame;
+        self.params.modes[2] = u32::from(render && self.config.show_streaks);
         self.ctx
             .queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.params));
         let mut enc = self.ctx.device.create_command_encoder(&Default::default());
         enc.clear_buffer(&self.deposits, 0, None);
         enc.clear_buffer(&self.totals, 0, Some(8));
+        if self.surface.is_some() {
+            enc.clear_buffer(&self.hits, 0, None);
+        }
         let [x, y, u, v] = self.params.dims;
-        for (i, items) in [self.config.drops, 1, self.config.drops.max(x * y + u * v)]
-            .into_iter()
-            .enumerate()
+        let visible = self.params.modes[2] != 0;
+        let streams = if visible { self.config.drops } else { 0 };
+        for (i, items) in [
+            self.config.drops,
+            u32::from(visible),
+            streams.max(x * y + u * v),
+        ]
+        .into_iter()
+        .enumerate()
         {
+            if items == 0 && self.clock.is_none() {
+                continue;
+            }
             let desc = self
                 .clock
                 .as_ref()
@@ -257,17 +323,72 @@ impl PrecipitationField {
             crate::capillary::dispatch_sheet(&mut pass, items.div_ceil(128));
         }
 
+        if drive_twin && let (Some(w), Some(other)) = (&self.water, &self.twin) {
+            enc.copy_buffer_to_buffer(
+                w.rain_forcing(),
+                0,
+                other.rain_forcing(),
+                0,
+                w.rain_forcing().size(),
+            );
+        }
         self.ctx.queue.submit(Some(enc.finish()));
+    }
+
+    fn water_step(&mut self, drive_twin: bool) -> FluidResult<()> {
         if let Some(w) = &mut self.water {
             w.step_rain(
                 self.config.fps.recip(),
                 self.clock.as_ref().map(|c| [c.pass(3), c.pass(4)]),
             )?;
         }
+        if drive_twin && let Some(other) = &mut self.twin {
+            other.step_rain(self.config.fps.recip(), None)?;
+        }
+        Ok(())
+    }
+
+    // Only the two capillary wave fronts evolve on a pinned bed. Save
+    // them once, then restore in-place without resetting the bead clock
+    // or rebuilding the receiver pipelines at a loop boundary.
+    fn wave_checkpoint(&mut self) -> FluidResult<()> {
+        let (Some(a), Some(b)) = (&self.water, &self.twin) else {
+            return Ok(());
+        };
+        let live = [a.rain_wave()?, b.rain_wave()?];
+        let device = &self.ctx.device;
+        let mut enc = device.create_command_encoder(&Default::default());
+        if let Some(saved) = &self.loop_start {
+            for (from, to) in saved.iter().zip(live) {
+                enc.copy_buffer_to_buffer(from, 0, to, 0, from.size());
+            }
+        } else {
+            self.loop_start = Some(live.map(|from| {
+                let snapshot = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("puddle loop start"),
+                    size: from.size(),
+                    usage: Usage::COPY_SRC | Usage::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                enc.copy_buffer_to_buffer(from, 0, &snapshot, 0, from.size());
+                snapshot
+            }));
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
+        Ok(())
+    }
+
+    fn surface_step(&mut self) -> FluidResult<()> {
         if let Some(f) = &mut self.film {
             f.step_rain(self.config.fps.recip())?;
         }
-        self.last = frame;
+        if let Some(d) = &mut self.surface {
+            d.step(
+                self.config.fps.recip(),
+                self.config.wind,
+                Some((&self.hits, 2 * self.config.drops)),
+            )?;
+        }
         Ok(())
     }
 
@@ -287,18 +408,55 @@ impl PrecipitationField {
             ));
         }
         let start = Instant::now();
-        if self.water.is_some() || self.film.is_some() {
+        let period = self.config.puddle.as_ref().map_or(0, |p| p.loop_frames);
+        let phase = |f: u32| if period > 0 { (f - 1) % period + 1 } else { f };
+        let sample = phase(frame);
+        if self.water.is_some() || self.film.is_some() || self.surface.is_some() {
             if frame < self.last {
                 *self = Self::new(self.config.clone())?;
             }
-            for f in self.last + 1..=frame {
+            let warm = self.config.preroll();
+            if self.last == 0 {
+                for f in 1..=warm + period {
+                    if cancelled() {
+                        return Err(FluidError::Cancelled);
+                    }
+                    self.dispatch(f, false, f <= warm);
+                    self.water_step(f <= warm)?;
+                    if f <= warm {
+                        self.surface_step()?;
+                    }
+                }
+                self.wave_checkpoint()?;
+            }
+            // Only the pinned basin is periodic. Evaluate one absolute
+            // precipitation stream for all other receivers, including on
+            // later cycles, without reapplying any of its hits to the bed.
+            let separate =
+                self.surface.is_some() || self.film.is_some() || self.config.show_streaks;
+            let first = if period > 0 && !separate {
+                (self.last + 1).max(frame - sample + 1)
+            } else {
+                self.last + 1
+            };
+            for f in first..=frame {
                 if cancelled() {
                     return Err(FluidError::Cancelled);
                 }
-                self.simulate(f)?;
+                let local = phase(f);
+                if local == 1 && f != 1 {
+                    self.wave_checkpoint()?;
+                }
+                self.dispatch(warm + local, f == frame && local == f, true);
+                self.water_step(true)?;
+                if local != f && separate {
+                    self.dispatch(warm + f, f == frame, false);
+                }
+                self.surface_step()?;
+                self.last = f;
             }
         } else {
-            self.simulate(frame)?;
+            self.dispatch(frame, true, false);
         }
         let simulation_ms = start.elapsed().as_secs_f64() * 1000.;
         let export = Instant::now();
@@ -313,10 +471,22 @@ impl PrecipitationField {
         let streaks = self
             .ctx
             .read_buffer_typed::<Streak>(&self.output, count as usize)?;
-        let water = self
-            .water
+        let water = match (&self.water, &self.basin) {
+            (Some(w), Some(b)) => b.sample(
+                &self.ctx,
+                w,
+                self.twin.as_ref().map(|other| {
+                    let t = sample as f32 / period as f32;
+                    (other, t * t * (3. - 2. * t))
+                }),
+            )?,
+            (Some(w), None) => w.render_state()?,
+            _ => Vec::new(),
+        };
+        let beads = self
+            .surface
             .as_ref()
-            .map(ShallowWaterSolver::render_state)
+            .map(SurfaceSolver::read)
             .transpose()?
             .unwrap_or_default();
         let film = self
@@ -339,6 +509,7 @@ impl PrecipitationField {
         Ok(RainFrame {
             frame,
             streaks,
+            beads,
             water,
             film,
         })
