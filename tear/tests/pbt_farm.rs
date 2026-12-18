@@ -1246,3 +1246,71 @@ fn p_farm_15_pose_reload_and_failure_detail() {
     )
     .check();
 }
+
+/// A keyed import can be regrouped without retaining the original collection.
+/// The ownership label never authorizes an external load; an explicit proxy
+/// on the very same mesh must still require the referenced sample.
+#[tear_pbt::test(profile = "pr")]
+fn regrouped_keyed_fluid_sequence() {
+    property(
+        r#gen::tuple((r#gen::i32_range(1..=128), r#gen::bool())),
+        |_, (first, split)| check_keyed_sequence(first, split),
+    )
+    .seed(0x4d46_4152_4d08)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("M-FARM-8")
+    .title("regrouped keyed meshes render until explicitly bound to external samples")
+    .check();
+}
+
+fn check_keyed_sequence(first: i32, split: bool) {
+    use ba_commands::{HandlerRegistry, SessionState};
+    use serde_json::json;
+
+    blender_sys::shared_engine(move |engine| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut state = SessionState::in_dir(
+            "fluid-track",
+            ba_supervisor::OwnedDir::create(&root.join("actor")).unwrap(),
+        );
+        let mut cfg = ba_protocol::BaConfig::default();
+        let registry = HandlerRegistry::new();
+        let specs = ba_spec::SpecRegistry::load_all();
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut call =
+            |op: &str, args| registry.dispatch(op, &args, engine, &mut state, &mut cfg, &specs);
+        call(
+            "script.run",
+            json!({"code":r#"
+            const s=C.scene; s.render.engine="CYCLES"; s.cycles.use_denoising=false;
+            const cam=D.objects.new("Cam",D.cameras.new("Cam"));
+            s.collection.objects.link(cam); cam.location=[0,0,5]; s.camera=cam;
+            await bpy.ops.mesh.primitive_cube_add({size:1.4});
+            C.object.name="Regrouped"; C.object["baku_fluid_sequence"]="FormerTrack";
+        "#}),
+        )
+        .unwrap();
+        engine
+            .file_save(root.join("take.blend"), false, false)
+            .unwrap();
+        let args = json!({"out_dir":root.join("out"),"frame_start":first,"frame_end":first+1,
+            "device":"CPU","worker":"home","samples":1,"chunk_size":if split {1} else {2}});
+        let rendered = call("render.sequence", args.clone()).unwrap();
+        assert_eq!(rendered["frames_rendered"], 2);
+        call(
+            "script.run",
+            json!({"code":r#"D.objects["Regrouped"]["baku_fluid_path"]="//missing/frame_0001.bfluid";"#}),
+        )
+        .unwrap();
+        let error = call("render.sequence", args).unwrap_err();
+        for detail in [
+            "Regrouped",
+            &format!("frame {first}"),
+            &format!("frame_{first:04}.bfluid"),
+        ] {
+            assert!(error.message.contains(detail), "{}", error.message);
+        }
+        assert!(!error.message.contains("Sequence verification"));
+    });
+}

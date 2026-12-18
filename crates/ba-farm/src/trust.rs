@@ -29,6 +29,8 @@ use crate::{Hash, Id};
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod keychain;
+mod named;
+pub use named::Names;
 
 /// Version of the on-disk trust store.
 const STORE_VERSION: u8 = 1;
@@ -171,6 +173,7 @@ pub struct Trust {
     /// The exclusive lock; released when this value is dropped.
     _lock: StoreLock,
     state: Stored,
+    named: Option<named::Named>,
     current_generations: Option<Box<CurrentGenerations>>,
 }
 
@@ -220,6 +223,7 @@ impl Trust {
             _lock: lock,
             state,
             current_generations: None,
+            named: None,
         };
         if !trust.state.invites.is_empty() {
             // A token is only good in the process that issued it: restart kills it.
@@ -256,10 +260,18 @@ impl Trust {
         self.state.epoch
     }
 
-    /// Whether this installation has any live trust: a grant, a paired home or a pending pairing.
+    /// Installation lifetime (including upgrades) follows durable pairing,
+    /// not the subset of peers admitted in the currently selected state.
+    /// A pre-upgrade pairing can stay available for explicit re-hosting
+    /// without inheriting a named grant.
     pub fn active(&self) -> bool {
-        !self.peers().is_empty()
-            || self.state.invites.iter().any(InviteRecord::live)
+        self.state.peers.iter().any(|p| {
+            p.revoked_at.is_none()
+                && match self.role {
+                    Role::Home => !p.grants.is_empty(),
+                    Role::Worker => p.paired_at.is_some(),
+                }
+        }) || self.state.invites.iter().any(InviteRecord::live)
             || (self.role == Role::Worker && self.state.pending_home.is_some())
     }
 
@@ -272,7 +284,7 @@ impl Trust {
             return false;
         };
         match self.role {
-            Role::Home => entry.grants.contains(&generation),
+            Role::Home => entry.grants.contains(&generation) && self.scoped(peer, generation),
             Role::Worker => entry.paired_at.is_some(),
         }
     }
@@ -341,7 +353,10 @@ impl Trust {
         );
         invite::check_routes(&addr.addrs)?;
 
-        if let Some(peer) = self.live_peer(worker).filter(|p| self.entry_admitted(p)) {
+        // Explicit hosting may add a name to an already paired installation,
+        // including after unhosting its last name or upgrading from document grants.
+        // Paired identity alone never admits a connection or a render.
+        if let Some(peer) = self.live_peer(worker).filter(|p| p.paired_at.is_some()) {
             if peer.grants.contains(&generation) {
                 return Ok(None);
             }
@@ -432,6 +447,12 @@ impl Trust {
             "the invitation token does not match"
         );
         let generation = record.grant;
+        if let Some(peer) = self.live_peer(worker) {
+            ensure!(
+                peer.grants.len() < MAX_GRANTS || peer.grants.contains(&generation),
+                "session grant capacity reached"
+            );
+        }
         let now = invite::now_unix();
         self.update(|state| {
             state.invites.retain(|record| record.id != invite_id);
@@ -462,7 +483,7 @@ impl Trust {
     /// Returns whether anything was revoked. All grants to the peer, its pending invitations and a
     /// worker's pinned or paired home are removed; the tombstone and the epoch advance stay.
     pub fn revoke(&mut self, id: &str) -> Result<bool> {
-        match parse_target(id)? {
+        let removed = match parse_target(id)? {
             Target::Peer(peer) => {
                 let removed = self.revoke_peer(peer)?;
                 if removed {
@@ -471,7 +492,9 @@ impl Trust {
                 Ok(removed)
             }
             Target::Invitation(invitation) => self.revoke_invitation(invitation),
-        }
+        }?;
+        self.prune_names()?;
+        Ok(removed)
     }
 
     /// Remember the home a worker is about to pair with. Persisted before any request is sent.
@@ -616,7 +639,7 @@ impl Trust {
             return false;
         }
         match self.role {
-            Role::Home => !entry.grants.is_empty(),
+            Role::Home => entry.grants.iter().any(|g| self.scoped(entry.id, *g)),
             Role::Worker => entry.paired_at.is_some(),
         }
     }
