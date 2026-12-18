@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    io::{BufReader, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -48,68 +49,219 @@ struct Cache {
 
 // A recipe is data, never an entry point. Capture its content at author time,
 // so deleting a whole cache doesn't delete the only way to rebuild it.
+const FLUID_LIMIT: u64 = 512 << 20;
+const CHUNK: usize = 64 << 10;
+
+// Older journals carry canonical JSON inline. Keep that representation for
+// small recipes; mesh-sized recipes are pinned by their original bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Recipe {
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     config: Value,
     blake3: String,
 }
 
 impl Recipe {
-    fn capture(project: &Project, dir: &str) -> Result<Option<Self>> {
-        let mut name = format!("{dir}/recipe.json");
-        if !checked(project, &name)?.try_exists()? {
-            name = format!("{dir}/baku.recipe.json");
+    fn path(project: &Project, dir: &str) -> Result<Option<PathBuf>> {
+        let mut path = checked(project, &format!("{dir}/recipe.json"))?;
+        if !path.try_exists()? {
+            path = checked(project, &format!("{dir}/baku.recipe.json"))?;
         }
-        if !checked(project, &name)?.try_exists()? {
+        if !path.try_exists()? {
             return Ok(None);
         }
-        let data = project.read_scoped(&name, 1 << 20)?;
-        let Ok(config) = serde_json::from_slice::<Value>(&data) else {
-            return Ok(None);
+        Ok(Some(path))
+    }
+
+    fn capture(project: &Project, path: &Path, pin: bool) -> Result<Option<Self>> {
+        let mut stage = None;
+        let recipe = project.with_file(path, FLUID_LIMIT, |input| {
+            if input.limit() <= 1 << 20 {
+                let mut reader = BufReader::with_capacity(CHUNK, input);
+                let config = serde_json::from_reader(&mut reader).unwrap_or_default();
+                std::io::copy(&mut reader, &mut std::io::sink())?;
+                return Ok(if safe_recipe(&config) {
+                    Some(Self {
+                        blake3: crate::blob::content_id(&config)?,
+                        config,
+                    })
+                } else {
+                    None
+                });
+            }
+            if pin {
+                stage = Some(tempfile::NamedTempFile::new_in(checked(
+                    project,
+                    ".baku-edit",
+                )?)?);
+            }
+            let (shape, blake3) =
+                fluid_json::<Shape>(input, stage.as_mut().map(|t| t.as_file_mut()))?;
+            Ok((shape == Shape::Liquid).then_some(Self {
+                config: Value::Null,
+                blake3,
+            }))
+        })?;
+        if let (Some(file), Some(recipe)) = (stage, &recipe) {
+            // Publish only after with_file has revalidated the source handle.
+            let target = checked(project, &recipe.name())?;
+            file.as_file().sync_all()?;
+            match file.persist_noclobber(target) {
+                Ok(_) => ba_frames::sync_dir(&project.state)?,
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    ensure!(
+                        digest(project, &recipe.name())? == recipe.blake3,
+                        "recipe store conflict"
+                    );
+                }
+                Err(e) => return Err(e.error.into()),
+            }
+        }
+        Ok(recipe)
+    }
+
+    fn name(&self) -> String {
+        format!(".baku-edit/recipe-{}.json", self.blake3)
+    }
+
+    // Only a real cache repair needs to materialize the mesh. Never pass
+    // unverified bytes or output paths from a project into the solver.
+    fn load(mut self, project: &Project) -> Result<Self> {
+        let hash = if self.config.is_null() {
+            blake3::Hash::from_hex(&self.blake3)?;
+            let (config, hash) =
+                project.with_file(&checked(project, &self.name())?, FLUID_LIMIT, |input| {
+                    fluid_json(input, None)
+                })?;
+            self.config = config;
+            hash
+        } else {
+            crate::blob::content_id(&self.config)?
         };
-        if !safe_recipe(&config) {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            blake3: crate::blob::content_id(&config)?,
-            config,
-        }))
+        ensure!(
+            hash == self.blake3 && safe_recipe(&self.config),
+            "invalid pinned fluid recipe"
+        );
+        Ok(self)
     }
 }
 
-// Only an output-free liquid recipe. No import paths, action selection,
-// secondary output trees, texture maps or caller-controlled playback.
+// Hash the same bytes that supplied the timing, including unknown fields
+// (often inline colliders) and any trailing bytes of a malformed manifest.
+fn fluid_json<T: serde::de::DeserializeOwned + Default>(
+    input: impl Read,
+    stage: Option<&mut File>,
+) -> Result<(T, String)> {
+    struct Hashing<'a, R>(R, blake3::Hasher, Option<&'a mut File>);
+    impl<R: Read> Read for Hashing<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.update(&buf[..n]);
+            if let Some(file) = &mut self.2 {
+                file.write_all(&buf[..n])?;
+            }
+            Ok(n)
+        }
+    }
+    let mut reader = BufReader::with_capacity(CHUNK, Hashing(input, blake3::Hasher::new(), stage));
+    let doc = match serde_json::from_reader(&mut reader) {
+        Err(e) if e.is_io() => return Err(e.into()),
+        result => result.unwrap_or_default(),
+    };
+    std::io::copy(&mut reader, &mut std::io::sink())?;
+    Ok((doc, reader.get_ref().1.finalize().to_string()))
+}
+#[derive(Default, Deserialize)]
+struct Timing {
+    sequence: Option<Box<Timing>>,
+    frame_start: Option<i64>,
+    frame_end: Option<i64>,
+    output: Option<Output>,
+}
+
+#[derive(Deserialize)]
+struct Output {
+    stride: Option<i64>,
+}
+
+// Apply the same output-free policy to an inline Value and a stream. Keep
+// only the type of the current value, never arrays of collider vertices.
+#[derive(Default, PartialEq)]
+enum Shape {
+    #[default]
+    Null,
+    Other,
+    Liquid,
+}
+
+impl<'de> Deserialize<'de> for Shape {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(Self::Null)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Shape {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an output-free fluid recipe")
+    }
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(Self::Null)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(Self::Other)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(Self::Other)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(Self::Other)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(Self::Other)
+    }
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self, E> {
+        if text.contains(['/', '\\', ':', '\0']) || text == ".." {
+            return Err(E::custom("path in recipe"));
+        }
+        Ok(Self::Other)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(Self::Other)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let mut shape = Self::Other;
+        while let Some(key) = map.next_key::<String>()? {
+            if key.ends_with("_dir")
+                || matches!(
+                    key.as_str(),
+                    "path"
+                        | "action"
+                        | "textures"
+                        | "bake_uv"
+                        | "playback"
+                        | "overwrite"
+                        | "gpu_fluid"
+                        | "wetting"
+                        | "shallow_water"
+                )
+            {
+                return Err(serde::de::Error::custom("unsafe recipe option"));
+            }
+            if map.next_value::<Self>()? != Self::Null
+                && matches!(key.as_str(), "scenario" | "scene" | "preset" | "emitters")
+            {
+                shape = Self::Liquid;
+            }
+        }
+        Ok(shape)
+    }
+}
+
 pub fn safe_recipe(config: &Value) -> bool {
-    fn safe(value: &Value) -> bool {
-        match value {
-            Value::Object(map) => map.iter().all(|(key, v)| {
-                !key.ends_with("_dir")
-                    && !matches!(
-                        key.as_str(),
-                        "path"
-                            | "action"
-                            | "textures"
-                            | "bake_uv"
-                            | "playback"
-                            | "overwrite"
-                            | "gpu_fluid"
-                            | "wetting"
-                            | "shallow_water"
-                    )
-                    && safe(v)
-            }),
-            Value::Array(items) => items.iter().all(safe),
-            Value::String(text) => !text.contains(['/', '\\', ':', '\0']) && text != "..",
-            _ => true,
-        }
-    }
-    config.as_object().is_some_and(|m| {
-        ["scenario", "scene", "preset", "emitters"]
-            .iter()
-            .any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
-    }) && safe(config)
+    matches!(Shape::deserialize(config), Ok(Shape::Liquid))
 }
-
 /// The solver stages this with its manifest. Preserve the numeric inputs,
 /// never the original output paths or scene mutation options.
 pub fn solve_recipe(dir: &Path, config: &Value) -> Result<Option<Value>> {
@@ -277,17 +429,16 @@ fn cache(project: &Project, input: &Fluid, pin: bool) -> Result<Cache> {
     let mut stride = 1;
     let mut through = None;
     if matches!(prefix, "frame_" | "spray_") && checked(project, &manifest)?.try_exists()? {
-        let data = project.read_scoped(&manifest, LIMIT)?;
-        let doc: Value = serde_json::from_slice(&data).unwrap_or_default();
-        let index = doc.get("sequence").unwrap_or(&doc);
-        start = index["frame_start"].as_i64().unwrap_or(1);
-        through = Some(index["frame_end"].as_i64().unwrap_or(0));
-        stride = index["output"]["stride"].as_i64().unwrap_or(1);
+        let (doc, hash) =
+            project.with_file(&checked(project, &manifest)?, FLUID_LIMIT, |input| {
+                fluid_json::<Timing>(input, None)
+            })?;
+        let index = doc.sequence.as_deref().unwrap_or(&doc);
+        start = index.frame_start.unwrap_or(1);
+        through = Some(index.frame_end.unwrap_or(0));
+        stride = index.output.as_ref().and_then(|o| o.stride).unwrap_or(1);
         ensure!(start > 0 && stride > 0, "invalid fluid sequence timing");
-        frames.insert(
-            "sequence.json".into(),
-            blake3::hash(&data).to_hex().to_string(),
-        );
+        frames.insert("sequence.json".into(), hash);
     }
     let expected: BTreeSet<_> = input
         .frames
@@ -311,10 +462,15 @@ fn cache(project: &Project, input: &Fluid, pin: bool) -> Result<Cache> {
     }
     Ok(Cache {
         through,
-        recipe: if direct {
-            None
+        // Validate the path before Blender commits a save. Only the
+        // publishing pass needs the contents, never a warm render check.
+        recipe: if !direct
+            && let Some(path) = Recipe::path(project, &dir)?
+            && pin
+        {
+            Recipe::capture(project, &path, true)?
         } else {
-            Recipe::capture(project, &dir)?
+            None
         },
         dir,
         frames,
@@ -423,8 +579,12 @@ impl Dependencies {
             let replaced = cache.frames.get("sequence.json").is_some_and(|hash| {
                 digest(p, &format!("{}/sequence.json", cache.dir)).is_ok_and(|v| v != *hash)
             }) || cache.recipe.as_ref().is_some_and(|pin| {
-                Recipe::capture(p, &cache.dir)
-                    .is_ok_and(|v| v.is_some_and(|r| r.blake3 != pin.blake3))
+                match Recipe::path(p, &cache.dir) {
+                    Ok(None) => false,
+                    Ok(Some(path)) => !Recipe::capture(p, &path, false)
+                        .is_ok_and(|v| v.is_some_and(|r| r.blake3 == pin.blake3)),
+                    Err(_) => true,
+                }
             });
             let recoverable = !replaced
                 && cache.recipe.is_some()
@@ -775,9 +935,6 @@ impl Scene {
             // Only the exposures this render will read. Preserve the saved
             // hashes even if a linked ID dropped out of Main on a failed load.
             let mut deps = Dependencies::capture(&self.project, inputs, false)?;
-            for cache in &mut deps.caches {
-                cache.recipe = None;
-            }
             if let Some(source) = pin {
                 deps.retain_pins(&source.dependencies);
                 deps.libraries.extend(source.dependencies.libraries.clone());
@@ -818,11 +975,6 @@ impl Scene {
         else {
             return Ok(None);
         };
-        ensure!(
-            safe_recipe(&recipe.config)
-                && recipe.blake3 == crate::blob::content_id(&recipe.config)?,
-            "invalid pinned fluid recipe"
-        );
         let path = checked(&self.project, dir)?;
         ensure!(
             !dir.starts_with('.') && !matches!(dir.split('/').next(), Some("history" | "masters")),
@@ -853,7 +1005,7 @@ impl Scene {
         Ok(Some(Repair {
             _lease: lease,
             path,
-            recipe,
+            recipe: recipe.load(&self.project)?,
             end,
             source: source.blake3.clone(),
         }))
