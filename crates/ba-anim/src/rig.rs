@@ -1,5 +1,6 @@
 //! Bridge from owned SDNA snapshots to the streams consumed by skinning.
 //! Parsing, group remapping and rest inverses happen once at bind time.
+mod external;
 use crate::{
     action::{self, Values},
     armature::Transform,
@@ -135,6 +136,12 @@ fn indices(src: &[i32]) -> Result<Vec<u32>> {
         .collect()
 }
 
+fn mapped_weight(map: &[Option<usize>], group: u32) -> Option<usize> {
+    // Blender's armature deform ignores MDeformWeight entries whose group
+    // index is outside the target's group range.
+    map.get(group as usize).copied().flatten()
+}
+
 impl Skin {
     fn read<'a>(
         object: Value<'a>,
@@ -179,11 +186,7 @@ impl Skin {
             let mut mapped = Vec::with_capacity(vertex.len());
             for &(group, w) in vertex {
                 ensure!(w.is_finite() && w >= 0.0, "invalid vertex weight");
-                if let Some(&i) = map
-                    .get(group as usize)
-                    .context("invalid vertex group index")?
-                    .as_ref()
-                {
+                if let Some(i) = mapped_weight(&map, group) {
                     mapped.push((i as u32, w));
                 }
             }
@@ -253,6 +256,7 @@ impl Skin {
 }
 
 pub struct Rig {
+    external: external::Sources,
     id: u64,
     pose: PosePlan,
     objects: Vec<Object>,
@@ -304,14 +308,28 @@ impl Rig {
             object.ty() == "Object" && object.id_name() == name,
             "rig library mismatch"
         );
+        // Look only in the selected rig's hierarchy; a sibling shot
+        // override must never silently retarget its bones or action.
+        let root = graph
+            .id(original.file, original.old)
+            .and_then(|id| id.override_library.as_ref())
+            .map(|o| o.hierarchy_root.pointer);
         let mut overrides = HashMap::new();
         for local in graph.local_overrides(original.file) {
-            if let Some(reference) = local
-                .override_library
-                .as_ref()
-                .and_then(|o| o.reference.original.as_ref())
-            {
-                overrides.insert((reference.file, reference.old), local.old);
+            let Some(over) = local.override_library.as_ref() else {
+                continue;
+            };
+            // None is a plain local rig. Some(0) is a legacy rootless
+            // override. Neither is a wildcard for sibling hierarchies.
+            if root != Some(over.hierarchy_root.pointer) {
+                continue;
+            }
+            if let Some(reference) = &over.reference.original {
+                let key = (reference.file, reference.old);
+                overrides
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(local.old));
             }
         }
         Self::read_resolved(source, name, meshes, |value| {
@@ -328,8 +346,12 @@ impl Rig {
             } else {
                 (file, value.old())
             };
-            if let Some(&local) = overrides.get(&(from, old)) {
-                return source.get(local).context("missing local override");
+            if let Some(&candidate) = overrides.get(&(from, old)) {
+                let local = candidate.context("ambiguous linked rig override")?;
+                return source
+                    .get(local)
+                    .filter(|v| v.ty() != "ID")
+                    .context("missing local override");
             }
             let target = files
                 .get(from)
@@ -347,6 +369,16 @@ impl Rig {
         name: &str,
         meshes: &[&str],
         resolve: impl Fn(Value<'a>) -> Result<Value<'a>>,
+    ) -> Result<Self> {
+        Self::bind_resolved(file, name, meshes, &resolve, true)
+    }
+
+    fn bind_resolved<'a>(
+        file: &'a Blend<'a>,
+        name: &str,
+        meshes: &[&str],
+        resolve: &impl Fn(Value<'a>) -> Result<Value<'a>>,
+        allow_external: bool,
     ) -> Result<Self> {
         let lookup = |name: &str| {
             let raw = file
@@ -371,8 +403,21 @@ impl Rig {
             .context("missing armature data")?;
         let mut source = ba_blend::pose::pose(owner)?.context("missing pose")?;
         let mut required = vec![owner];
+        let mut external = external::Sources::default();
         for channel in &mut source.channels {
             for c in &mut channel.constraints {
+                if c.flags & ((1 << 2) | (1 << 9)) != 0 {
+                    continue;
+                }
+                if c.target != 0 && !c.subtarget.is_empty() && allow_external {
+                    let obj = resolve(owner.file().get(c.target).context("missing target ID")?)?;
+                    let target = scope.id(obj);
+                    if target != id {
+                        c.target = target;
+                        external.bind(obj, c, resolve)?;
+                        continue;
+                    }
+                }
                 for target in [&mut c.target, &mut c.pole_target] {
                     if *target == 0 {
                         continue;
@@ -389,7 +434,7 @@ impl Rig {
             let obj = lookup(mesh)?;
             required.push(obj);
             skins.push(
-                Skin::read(obj, &mut scope, id, &pose, &resolve)
+                Skin::read(obj, &mut scope, id, &pose, resolve)
                     .with_context(|| format!("binding {mesh}"))?,
             );
         }
@@ -419,7 +464,7 @@ impl Rig {
                     parent_inverse: Mat4::from_cols_array(&v.floats("parentinv")),
                     base: transform(v, false),
                     delta: transform(v, true),
-                    animation: scope.animation(v, &resolve)?,
+                    animation: scope.animation(v, resolve)?,
                 });
             }
             for obj in path.into_iter().rev() {
@@ -433,7 +478,7 @@ impl Rig {
             .find(|o| o.id == id)
             .and_then(|o| o.animation.as_ref())
             .and_then(|data| crate::dense::DensePose::bind(data, &actions, &pose));
-        let segments = crate::bendy::Segments::new(pose.armature())?;
+        let segments = crate::bendy::Segments::new(pose.armature(), data, owner)?;
         if segments.enabled() {
             let mut world = HashMap::<u64, Mat4>::new();
             for obj in &objects {
@@ -465,6 +510,7 @@ impl Rig {
             }
         }
         Ok(Self {
+            external,
             id,
             pose,
             objects,
@@ -537,11 +583,14 @@ impl Rig {
             };
             objects.insert(obj.id, ObjectSpace { world, local });
         }
+        self.external.sample(frame, &mut objects)?;
         let world = objects.get(&self.id).context("missing rig")?.world;
         let bones = self
             .pose
             .evaluate(&channels, world, &objects, &rig_values)?;
-        let deform = self.segments.matrices(self.pose.armature(), &bones)?;
+        let deform = self
+            .segments
+            .matrices(self.pose.armature(), &bones, &rig_values)?;
         let mut skins = Vec::with_capacity(self.skins.len());
         for skin in &self.skins {
             let mesh = objects.get(&skin.object).context("missing skin")?.world;
@@ -565,5 +614,20 @@ impl Rig {
             bones,
             skins,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_of_range_vertex_groups_are_ignored() {
+        let map = [Some(2), None, Some(0)];
+        assert_eq!(mapped_weight(&map, 0), Some(2));
+        assert_eq!(mapped_weight(&map, 1), None);
+        assert_eq!(mapped_weight(&map, 2), Some(0));
+        assert_eq!(mapped_weight(&map, 3), None);
+        assert_eq!(mapped_weight(&map, u32::MAX), None);
     }
 }
