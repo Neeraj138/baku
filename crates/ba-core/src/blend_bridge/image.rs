@@ -1,4 +1,6 @@
 //! Only bytes in the document or beside it may enter a renderer lease.
+#[path = "texture_exr.rs"]
+mod texture_exr;
 use anyhow::{Context, Result, ensure};
 use ba_blend::Blend;
 use ba_scene_graph::{AssetIndex, H, wire};
@@ -26,9 +28,16 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
     {
         return Ok(bytes);
     }
+    if bytes.starts_with(&[0x76, 0x2f, 0x31, 1]) {
+        ensure!(
+            texture_exr::layout(&bytes).is_some(),
+            "unsupported EXR texture layout"
+        );
+        return Ok(bytes);
+    }
     ensure!(
         bytes.len() >= 3 && bytes.starts_with(&[0xff, 0xd8, 0xff]),
-        "expected packed or relative PNG, Radiance or JPEG image"
+        "expected packed or relative PNG, Radiance, EXR or JPEG image"
     );
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
@@ -45,35 +54,102 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
     Ok(bytes)
 }
 
+fn relative(base: &Path, name: &str) -> Result<Vec<u8>> {
+    let relative = Path::new(name.strip_prefix("//").unwrap_or(name));
+    ensure!(
+        relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+        "expected a document-relative image path"
+    );
+    let root = base.canonicalize()?;
+    let path = root.join(relative).canonicalize()?;
+    ensure!(
+        path.starts_with(root) && path.is_file(),
+        "image outside document"
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((MAX_IMAGE + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A single content-addressed asset carries the tile list and encoded pixels.
+/// No filename or directory from the document crosses the renderer boundary.
+fn tiled(blend: &Blend<'_>, base: &Path, image: &ba_blend::library::Image) -> Result<Vec<u8>> {
+    let raw = blend.get(image.old).context("missing tiled image")?;
+    let mut tiles: Vec<_> = raw
+        .list("tiles")
+        .take(129)
+        .map(|v| v.int("tile_number"))
+        .collect();
+    ensure!((1..=128).contains(&tiles.len()), "unsupported tile count");
+    tiles.sort_unstable();
+    ensure!(!tiles.windows(2).any(|t| t[0] == t[1]), "duplicate tile");
+    let mut data = b"BAUDIM01".to_vec();
+    data.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
+    for tile in tiles {
+        ensure!((1001..=2000).contains(&tile), "invalid UDIM number");
+        let packed = image
+            .packed_files
+            .iter()
+            .find(|p| p.view == 0 && i64::from(p.tile_number) == tile);
+        let bytes = if let Some(p) = packed {
+            Cow::Borrowed(p.bytes(blend).context("invalid packed tile")?)
+        } else {
+            ensure!(
+                image.path.contains("<UDIM>") || image.path.contains("<UVTILE>"),
+                "missing UDIM token"
+            );
+            let uv = format!("u{}_v{}", (tile - 1001) % 10 + 1, (tile - 1001) / 10 + 1);
+            let name = image
+                .path
+                .replace("<UDIM>", &tile.to_string())
+                .replace("<UVTILE>", &uv);
+            Cow::Owned(relative(base, &name)?)
+        };
+        let bytes = normalized(bytes)?;
+        ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG tile");
+        ensure!(
+            data.len() + 8 + bytes.len() <= MAX_IMAGE,
+            "UDIM asset too large"
+        );
+        data.extend_from_slice(&(tile as u32).to_le_bytes());
+        data.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        data.extend_from_slice(&bytes);
+    }
+    Ok(data)
+}
+/// The compact graph distinguishes straight and premultiplied alpha.
+/// Channel-packed and ignored alpha require a different image loader mode.
+pub(super) fn with_alpha(bytes: Cow<'_, [u8]>, alpha: i64) -> Result<Cow<'_, [u8]>> {
+    if !matches!(alpha, 2 | 3) || bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Ok(bytes);
+    }
+    ensure!(bytes.len() <= MAX_IMAGE - 12, "image too large");
+    let mut tagged = Vec::with_capacity(bytes.len() + 12);
+    tagged.extend_from_slice(b"BAALPH01");
+    tagged.extend_from_slice(&(alpha as u32).to_le_bytes());
+    tagged.extend_from_slice(&bytes);
+    Ok(Cow::Owned(tagged))
+}
+
 /// Resolve a packed or document-relative image into a BSG1 asset.
 pub fn texture(blend: &Blend<'_>, base: &Path, old: u64, assets: &mut AssetIndex) -> Result<H> {
     let image = blend
         .images()
         .find(|img| img.old == old)
         .context("missing image ID")?;
-    let raw = if let Some(packed) = image.packed_bytes(blend) {
-        Cow::Borrowed(packed)
+    let bytes = if image.source == 6 {
+        Cow::Owned(tiled(blend, base, &image)?)
+    } else if let Some(packed) = image.packed_bytes(blend) {
+        normalized(Cow::Borrowed(packed))?
     } else {
-        let relative = Path::new(image.path.strip_prefix("//").unwrap_or(&image.path));
-        ensure!(
-            relative
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-            "expected a document-relative image path"
-        );
-        let root = base.canonicalize()?;
-        let path = root.join(relative).canonicalize()?;
-        ensure!(
-            path.starts_with(root) && path.is_file(),
-            "image outside document"
-        );
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take((MAX_IMAGE + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        Cow::Owned(bytes)
+        normalized(Cow::Owned(relative(base, &image.path)?))?
     };
-    let bytes = normalized(raw)?;
+    let alpha = blend.get(old).map_or(0, |v| v.int("alpha_mode"));
+    let bytes = with_alpha(bytes, alpha)?;
     let hash = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
     let id = hash[..16].try_into().unwrap();
     assets.0.entry(id).or_insert_with(|| bytes.into_owned());
