@@ -19,18 +19,59 @@ const EXEC: &str = "/usr/bin/sandbox-exec";
 const BASE: &str = include_str!("macos.sb");
 const METAL: &str = include_str!("metal.sb");
 
+// Metal passes scoped extensions to its compiler service. Without the
+// GPUArchiver extension macOS 26 crashes creating an archive; without the
+// output extension it silently discards serialized pipelines. No account
+// cache read/write permission is granted to the renderer itself.
+fn compiler_cache() -> Option<PathBuf> {
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: confstr writes at most buf.len() bytes including its NUL.
+    let len = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_CACHE_DIR,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if len < 2 || len > buf.len() {
+        return None;
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&buf[..len - 1]));
+    let root = path.canonicalize().ok()?;
+    // SAFETY: geteuid takes no arguments.
+    let uid = unsafe { libc::geteuid() };
+    if root.symlink_metadata().ok()?.uid() != uid {
+        return None;
+    }
+    // The compiler cannot obtain a scoped extension for a missing directory.
+    for name in ["com.apple.gpuarchiver", "com.apple.metalfe"] {
+        let dir = root.join(name);
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return None;
+        }
+        let m = dir.symlink_metadata().ok()?;
+        if !m.is_dir() || m.uid() != uid || m.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    Some(root)
+}
+
 pub(super) fn available(device: Device) -> bool {
     matches!(device, Device::Cpu | Device::Metal)
         && fs::symlink_metadata(EXEC)
             .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
-pub(super) fn command(
+pub fn command(
     exe: &Path,
     lib: &Path,
     scene: &Path,
     output: &Path,
     device: Device,
+    cache: bool,
 ) -> Result<Command> {
     ensure!(
         exe.file_name().is_some_and(|n| n == "ba-daemon"),
@@ -40,12 +81,19 @@ pub(super) fn command(
         lib.join("libbaku.dylib").is_file() && lib.join("5.3").is_dir(),
         "missing Blender runtime"
     );
-    let mut cmd = launch(exe, lib, scene, output, device)?;
+    let mut cmd = launch(exe, lib, scene, output, device, cache)?;
     cmd.arg("--render-child");
     Ok(cmd)
 }
 
-fn launch(exe: &Path, lib: &Path, scene: &Path, output: &Path, device: Device) -> Result<Command> {
+fn launch(
+    exe: &Path,
+    lib: &Path,
+    scene: &Path,
+    output: &Path,
+    device: Device,
+    cache: bool,
+) -> Result<Command> {
     ensure!(available(device), "no verified Seatbelt launcher");
     for path in [exe, lib, scene, output] {
         ensure!(
@@ -97,8 +145,29 @@ fn launch(exe: &Path, lib: &Path, scene: &Path, output: &Path, device: Device) -
         ));
     }
     let mut profile = BASE.to_owned();
+    let mut archives = false;
     if device == Device::Metal {
         profile.push_str(METAL);
+        if cache
+            && let Some(dir) = compiler_cache()
+            && let Some(path) = dir.to_str()
+        {
+            cmd.arg("-D")
+                .arg(format!("ARCHIVER={path}/com.apple.gpuarchiver"));
+            cmd.arg("-D")
+                .arg(format!("METALFE={path}/com.apple.metalfe"));
+            profile.push_str(
+                r#"
+(allow file-read-metadata (path-ancestors (param "ARCHIVER")) (path-ancestors (param "METALFE")))
+(allow file-issue-extension
+    (require-all (extension-class "com.apple.app-sandbox.read-write")
+        (require-any (subpath (param "ARCHIVER"))
+                     (subpath (param "METALFE"))
+                     (subpath (string-append (param "OUT") "/cache/cycles/kernels")))))
+"#,
+            );
+            archives = true;
+        }
     }
     cmd.arg("-p")
         .arg(profile)
@@ -117,11 +186,10 @@ fn launch(exe: &Path, lib: &Path, scene: &Path, output: &Path, device: Device) -
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         cmd.env(var, &dir);
     }
-    // Metal's binary-archive path uses the account-wide Darwin cache even
-    // with TMPDIR and CFFIXED_USER_HOME redirected. Disable only that cache
-    // rather than granting a renderer access to another job's GPU archives.
-    cmd.env("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1")
-        .env("CFFIXED_USER_HOME", out.join("home"))
+    if !archives {
+        cmd.env("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1");
+    }
+    cmd.env("CFFIXED_USER_HOME", out.join("home"))
         .env("USER", "renderer")
         .env("LOGNAME", "renderer")
         .env("LANG", "en_US.UTF-8")
@@ -236,6 +304,15 @@ mod tests {
     #[ignore = "only invoked inside the Seatbelt test launcher"]
     fn sentinel() {
         let (input, out) = child_paths().unwrap();
+        if let Some(cache) = std::env::var_os("TEST_COMPILER_CACHE") {
+            for name in ["com.apple.gpuarchiver", "com.apple.metalfe"] {
+                let dir = Path::new(&cache).join(name);
+                // The renderer can issue an extension to the compiler, but
+                // cannot open or write the account-wide cache itself.
+                permission(c"file-read-data", &dir, false).unwrap();
+                permission(c"file-write-create", &dir.join("test"), false).unwrap();
+            }
+        }
         assert_eq!(fs::read(input).unwrap(), b"input");
         let outside = out.parent().unwrap().join("unrelated");
         assert!(fs::read(&outside).is_err());
@@ -267,9 +344,21 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let lib = root.join("lib");
         fs::create_dir(&lib).unwrap();
-        for device in [Device::Cpu, Device::Metal] {
+        for (device, cache) in [
+            (Device::Cpu, false),
+            (Device::Metal, false),
+            (Device::Metal, true),
+        ] {
             let out = root.join("out");
-            let mut cmd = launch(&exe, &lib, &scene, &out, device).unwrap();
+            let mut cmd = launch(&exe, &lib, &scene, &out, device, cache).unwrap();
+            if cache {
+                cmd.env("TEST_COMPILER_CACHE", compiler_cache().unwrap());
+            } else {
+                assert!(
+                    !cmd.get_args()
+                        .any(|arg| arg.to_string_lossy().contains("file-issue-extension"))
+                );
+            }
             std::os::unix::fs::symlink(&outside, out.join("absolute")).unwrap();
             std::os::unix::fs::symlink("../unrelated", out.join("relative")).unwrap();
             fs::write(

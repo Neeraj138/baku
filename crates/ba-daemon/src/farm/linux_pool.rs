@@ -143,6 +143,15 @@ impl Lane {
             recipe.device,
             linked,
         )?;
+        if direct && recipe.device == Device::Optix {
+            super::shader::restore(
+                &ctx.state,
+                &dir.path().join("jobs/cache/optix"),
+                super::shader::OPTIX,
+                ba_supervisor::ShaderCache::kernel_budget(cfg.shader_cache_size),
+                env!("BA_FARM_COMMIT").as_bytes(),
+            );
+        }
         let mut child = Command::from(warm.command)
             .kill_on_drop(true)
             .stdin(Stdio::piped())

@@ -49,6 +49,9 @@ pub(super) struct Pool {
 
 struct Lane {
     child: Child,
+    // A cancelled exchange still owns the child until retire() reaps it.
+    admission: Option<gpu_slot::FarmSlot>,
+    cache_key: Option<ba_farm::Hash>,
     input: ChildStdin,
     output: ChildStdout,
     dir: tempfile::TempDir,
@@ -81,13 +84,27 @@ impl Lane {
         let scene = dir.path().join("scene.blend");
         fs::write(&scene, b"baku/reference/1")?;
         let library = blender_sys::loaded_lib_path();
-        let command = sandbox::command(
+        let budget = cfg.shader_cache_size;
+        let command = sandbox::macos::command(
             &launcher.exe,
             library.parent().context("runtime")?,
             &scene,
             &dir.path().join("out"),
             Device::Metal,
+            budget > 0,
         )?;
+        let cache_key = (budget > 0)
+            .then(super::launcher::metal_cache_key)
+            .transpose()?
+            .filter(|key| {
+                !super::shader::restore(
+                    &launcher.state,
+                    &dir.path().join("out/cache/cycles"),
+                    super::shader::METAL,
+                    budget,
+                    key,
+                )
+            });
         let mut child = Command::from(command)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -102,6 +119,8 @@ impl Lane {
         let output = child.stdout.take().context("reply pipe")?;
         Ok(Some(Self {
             child,
+            admission: None,
+            cache_key,
             input,
             output,
             dir,
@@ -168,13 +187,18 @@ impl Lane {
         }
         let work = self.dir.path();
         let pid = self.child.id().context("child exited")?;
+        ensure!(self.admission.is_none(), "interrupted Metal exchange");
         let Some(slot) =
             gpu_slot::farm_try_acquire(&launcher.config, true, pid).map_err(anyhow::Error::msg)?
         else {
             return Ok(None);
         };
         let request = ba_protocol::encode_frame(task)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        self.admission = Some(slot);
+        // The first factory probe also serializes the generic pipelines.
+        // Under compiler contention that one-time build can exceed 600 s.
+        let budget = if task.probe { 1200 } else { 600 };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(budget);
         let pressure = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -237,10 +261,22 @@ impl Lane {
             let _ = self.child.kill().await;
             let _ = self.child.wait().await;
         }
-        drop(slot);
+        self.admission = None;
         let Some(done) = result? else { return Ok(None) };
         let out = work.join("out");
         let png = sandbox::read_output(&out)?;
+        if task.probe
+            && let Some(key) = self.cache_key.take()
+            && ba_farm::png::validate(&png, [64, 64]).is_ok()
+        {
+            super::shader::save_probe(
+                &launcher.state,
+                &out.join("cache/cycles"),
+                super::shader::METAL,
+                launcher.config.shader_cache_size,
+                &key,
+            );
+        }
         fs::remove_file(out.join(sandbox::FRAME_FILE))?;
         Ok(Some((png, done)))
     }
@@ -270,13 +306,15 @@ impl Pool {
         mut task: Task,
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
-        if task.probe {
-            self.retire().await;
-        } else if scene.is_none() {
+        if !task.probe && scene.is_none() {
             return Err(Reason::Failed);
         }
         let mut slot = self.lane.lock().await;
         if task.probe {
+            if let Some(lane) = slot.lane.as_mut() {
+                lane.stop().await;
+            }
+            *slot = PoolSlot::default();
             slot.lane = match Lane::start(launcher) {
                 Ok(lane) => lane,
                 Err(_) => {
@@ -426,6 +464,47 @@ impl Pool {
             }
         }
     }
+}
+
+/// P-FR-3: start from an empty worker state. Kill the first child after
+/// its verified probe, discard the launcher, and time a genuine cold PID.
+#[cfg(all(test, feature = "script"))]
+#[tokio::test]
+#[ignore = "requires isolated Metal test capacity and BA_METAL_DAEMON"]
+async fn metal_probe_survives_sigkill() -> Result<()> {
+    use ba_farm::worker::Renderer;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut previous = None;
+    for round in 0..2 {
+        let mut launcher = super::worker_launcher(&root, &root, Default::default(), Device::Metal)?;
+        launcher.exe = std::path::PathBuf::from(
+            std::env::var_os("BA_METAL_DAEMON").context("BA_METAL_DAEMON")?,
+        )
+        .canonicalize()?;
+        let start = std::time::Instant::now();
+        launcher
+            .warmup()
+            .await
+            .map_err(|e| anyhow::anyhow!("probe: {e:?}"))?;
+        let elapsed = start.elapsed();
+        let mut slot = launcher.pool.lane.lock().await;
+        let child = &mut slot.lane.as_mut().unwrap().child;
+        let pid = child.id().unwrap();
+        eprintln!("P-FR-3 round={round} pid={pid} warmup={elapsed:?}");
+        assert_ne!(previous, Some(pid));
+        previous = Some(pid);
+        child.kill().await?;
+        drop(slot);
+        launcher.retire().await;
+        // The marker can only be published with non-empty generic binaries.
+        assert!(root.join("cycles-metal-cache/data/kernels").is_dir());
+        assert!(root.join("cycles-metal-cache/version").is_file());
+        if round == 1 {
+            ensure!(elapsed < Duration::from_secs(30), "cold restart");
+        }
+    }
+    Ok(())
 }
 
 /// P-CH-5 physical check: both real sealed inputs must be reopened by the
