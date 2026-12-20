@@ -7,25 +7,14 @@ use crate::wire::{Codec, slab_hash, take};
 use crate::{Error, H};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Pinned reflected shader registry manifest for the allowlisted Cycles 5.3
-/// subset. The graph header stores its BLAKE3 fingerprint.
-pub const REGISTRY: &str = concat!(
-    "BSG1/shader/v1;cycles=5.3.0;options=0;",
-    "output(surface:closure);",
-    "principled_bsdf(base_color:color,metallic:f32,roughness:f32,ior:f32,alpha:f32,",
-    "emission_color:color,emission_strength:f32,transmission:f32,coat:f32,normal:vector)->BSDF:closure;",
-    "noise_texture(dimensions:enum[2D,3D,4D],scale:f32,detail:f32,roughness:f32?,vector:vector?)->fac:f32,color:color;",
-    "rgb_ramp(fac:f32,color_ramp:f32x4[257],interpolate:bool?)->color:color;",
-    "bump(strength:f32,height:f32,normal:vector?)->normal:vector;",
-    "image_texture(filename:asset,colorspace:enum[Linear,Non-Color,sRGB],alpha_type:enum[auto,premul,straight],vector:vector?)->color:color,alpha:f32;",
-    "background_shader(color:color,strength:f32)->background:closure"
-);
+mod registry;
+pub use registry::REGISTRY;
 
 const MAX_STRINGS: usize = 4096;
 const MAX_STRING_LEN: usize = 1024;
 const MAX_STRINGS_BYTES: usize = 1 << 20;
-const MAX_NODES: u32 = 1024;
-const MAX_LINKS: u32 = 8192;
+const MAX_NODES: u32 = 64;
+const MAX_LINKS: u32 = 128;
 const MAX_DEPTH: u16 = 64;
 /// Extra references carry distinct stream contracts, even though both
 /// payloads have kind 13. A LUT is not interchangeable with an encoded image.
@@ -54,8 +43,11 @@ enum Ty {
     U64,
 }
 
+/// Linkable socket classes in the compact registry. Non-linkable settings
+/// such as enum properties do not have a link kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LinkKind {
+pub enum LinkKind {
+    Integer,
     Float,
     Color,
     Vector,
@@ -99,8 +91,8 @@ impl Ty {
             Ty::Color => Some(LinkKind::Color),
             Ty::Vector => Some(LinkKind::Vector),
             Ty::Closure => Some(LinkKind::Closure),
+            Ty::I32 => Some(LinkKind::Integer),
             Ty::Bool
-            | Ty::I32
             | Ty::U32
             | Ty::F2
             | Ty::Enum
@@ -118,6 +110,7 @@ struct InputSpec {
     name: &'static str,
     ty: Ty,
     required: bool,
+    linkable: bool,
     enums: &'static [&'static str],
 }
 
@@ -140,111 +133,22 @@ impl NodeSpec {
     }
 }
 
-const ENUM_NOISE_DIM: &[&str] = &["2D", "3D", "4D"];
-const ENUM_COLORSPACE: &[&str] = &["Linear", "Non-Color", "sRGB"];
-const ENUM_ALPHA: &[&str] = &["auto", "premul", "straight"];
-
 const fn input(
     name: &'static str,
     ty: Ty,
     required: bool,
+    linkable: bool,
     enums: &'static [&'static str],
 ) -> InputSpec {
     InputSpec {
         name,
         ty,
         required,
+        linkable,
         enums,
     }
 }
-static OUT_INPUTS: &[InputSpec] = &[input("surface", Ty::Closure, true, &[])];
-
-static PRINCIPLED_INPUTS: &[InputSpec] = &[
-    input("alpha", Ty::F32, true, &[]),
-    input("base_color", Ty::Color, true, &[]),
-    input("coat", Ty::F32, true, &[]),
-    input("emission_color", Ty::Color, true, &[]),
-    input("emission_strength", Ty::F32, true, &[]),
-    input("ior", Ty::F32, true, &[]),
-    input("metallic", Ty::F32, true, &[]),
-    input("normal", Ty::Vector, false, &[]),
-    input("roughness", Ty::F32, true, &[]),
-    input("transmission", Ty::F32, true, &[]),
-];
-
-static PRINCIPLED_OUTPUTS: &[OutputSpec] = &[OutputSpec {
-    name: "BSDF",
-    ty: Ty::Closure,
-}];
-
-static NOISE_INPUTS: &[InputSpec] = &[
-    input("detail", Ty::F32, true, &[]),
-    input("dimensions", Ty::Enum, true, ENUM_NOISE_DIM),
-    input("roughness", Ty::F32, false, &[]),
-    input("scale", Ty::F32, true, &[]),
-    input("vector", Ty::Vector, false, &[]),
-];
-
-static NOISE_OUTPUTS: &[OutputSpec] = &[
-    OutputSpec {
-        name: "color",
-        ty: Ty::Color,
-    },
-    OutputSpec {
-        name: "fac",
-        ty: Ty::F32,
-    },
-];
-
-static RAMP_INPUTS: &[InputSpec] = &[
-    input("color_ramp", Ty::Array, true, &[]),
-    input("fac", Ty::F32, true, &[]),
-    input("interpolate", Ty::Bool, false, &[]),
-];
-
-static RAMP_OUTPUTS: &[OutputSpec] = &[OutputSpec {
-    name: "color",
-    ty: Ty::Color,
-}];
-
-static BUMP_INPUTS: &[InputSpec] = &[
-    input("height", Ty::F32, true, &[]),
-    input("normal", Ty::Vector, false, &[]),
-    input("strength", Ty::F32, true, &[]),
-];
-
-static BUMP_OUTPUTS: &[OutputSpec] = &[OutputSpec {
-    name: "normal",
-    ty: Ty::Vector,
-}];
-
-static IMAGE_INPUTS: &[InputSpec] = &[
-    input("alpha_type", Ty::Enum, true, ENUM_ALPHA),
-    input("colorspace", Ty::Enum, true, ENUM_COLORSPACE),
-    input("filename", Ty::Asset, true, &[]),
-    input("vector", Ty::Vector, false, &[]),
-];
-
-static IMAGE_OUTPUTS: &[OutputSpec] = &[
-    OutputSpec {
-        name: "alpha",
-        ty: Ty::F32,
-    },
-    OutputSpec {
-        name: "color",
-        ty: Ty::Color,
-    },
-];
-
-static BACKGROUND_INPUTS: &[InputSpec] = &[
-    input("color", Ty::Color, true, &[]),
-    input("strength", Ty::F32, true, &[]),
-];
-
-static BACKGROUND_OUTPUTS: &[OutputSpec] = &[OutputSpec {
-    name: "background",
-    ty: Ty::Closure,
-}];
+static OUT_INPUTS: &[InputSpec] = &[input("surface", Ty::Closure, true, true, &[])];
 
 static OUTPUT_SPEC: NodeSpec = NodeSpec {
     name: "output",
@@ -252,45 +156,14 @@ static OUTPUT_SPEC: NodeSpec = NodeSpec {
     outputs: &[],
 };
 
-static NODE_SPECS: &[NodeSpec] = &[
-    NodeSpec {
-        name: "principled_bsdf",
-        inputs: PRINCIPLED_INPUTS,
-        outputs: PRINCIPLED_OUTPUTS,
-    },
-    NodeSpec {
-        name: "noise_texture",
-        inputs: NOISE_INPUTS,
-        outputs: NOISE_OUTPUTS,
-    },
-    NodeSpec {
-        name: "rgb_ramp",
-        inputs: RAMP_INPUTS,
-        outputs: RAMP_OUTPUTS,
-    },
-    NodeSpec {
-        name: "bump",
-        inputs: BUMP_INPUTS,
-        outputs: BUMP_OUTPUTS,
-    },
-    NodeSpec {
-        name: "image_texture",
-        inputs: IMAGE_INPUTS,
-        outputs: IMAGE_OUTPUTS,
-    },
-    NodeSpec {
-        name: "background_shader",
-        inputs: BACKGROUND_INPUTS,
-        outputs: BACKGROUND_OUTPUTS,
-    },
-];
-
 fn explicit_spec(name: &str) -> Option<&'static NodeSpec> {
-    NODE_SPECS.iter().find(|spec| spec.name == name)
+    registry::SPECS.iter().find(|spec| spec.name == name)
 }
 
 fn registry_hash() -> H {
-    *blake3::hash(REGISTRY.as_bytes()).as_bytes()
+    static HASH: std::sync::LazyLock<H> =
+        std::sync::LazyLock::new(|| blake3::hash(REGISTRY.as_bytes()).into());
+    *HASH
 }
 
 fn is_zero_h(h: &H) -> bool {
@@ -376,6 +249,21 @@ pub enum Value {
 pub struct Node {
     pub ty: &'static str,
     pub params: BTreeMap<&'static str, Value>,
+}
+
+impl Node {
+    pub fn input_kind(&self, name: &str) -> Option<LinkKind> {
+        explicit_spec(self.ty)?
+            .inputs
+            .iter()
+            .find(|s| s.name == name && s.linkable)?
+            .ty
+            .link_kind()
+    }
+
+    pub fn output_kind(&self, name: &str) -> Option<LinkKind> {
+        explicit_spec(self.ty)?.output(name)?.ty.link_kind()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -719,10 +607,13 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
             .position(|s| s.name == in_name)
             .ok_or(Error::Invalid("unknown input socket"))?;
         let input = &dst_spec.inputs[in_pos];
-        let compatible = match (output.ty.link_kind(), input.ty.link_kind()) {
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        };
+        let compatible = input.linkable
+            && match (output.ty.link_kind(), input.ty.link_kind()) {
+                // Cycles ShaderGraph::connect inserts numeric conversion nodes.
+                // Keep closures separate and never coerce enum/property sockets.
+                (Some(a), Some(b)) => (a == LinkKind::Closure) == (b == LinkKind::Closure),
+                _ => false,
+            };
         if !compatible {
             return Err(Error::Invalid("incompatible link"));
         }
@@ -763,9 +654,13 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     let mut adjacency = vec![Vec::new(); total_nodes];
     let mut incoming = vec![Vec::new(); total_nodes];
     let mut indegree = vec![0u32; total_nodes];
-    for &(src, dst) in &links {
+    let mut height = vec![None; total_nodes];
+    for (&(src, dst), link) in links.iter().zip(&decoded.links) {
         let s = node_index(src, &nodes).ok_or(Error::Invalid("link source missing"))?;
         let d = node_index(dst, &nodes).ok_or(Error::Invalid("link destination missing"))?;
+        if link.inlet == "height" && d != 0 && nodes[d - 1].1.name == "bump" {
+            height[d] = Some(s);
+        }
         adjacency[s].push(d);
         incoming[d].push(s);
         indegree[d] = indegree[d].checked_add(1).ok_or(Error::Size)?;
@@ -778,10 +673,29 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     }
     let mut depth = vec![0u16; total_nodes];
     let mut processed = 0usize;
+    let mut expanded = nodes.len() + links.len();
+    let mut ancestors = vec![0u64; total_nodes];
+    let mut extra = vec![0usize; total_nodes];
     while let Some(u) = queue.pop_front() {
         processed += 1;
+        // Same bound as the standalone worker: each Height branch gets
+        // two extra samples. Count shared ancestors once per branch, not
+        // once per path. Index zero is the implicit output, never a source.
+        if let Some(source) = height[u] {
+            let mut mask = ancestors[source] | (1u64 << (source - 1));
+            let mut cost = 1;
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize + 1;
+                cost += 1 + incoming[i].len() + extra[i];
+                mask &= mask - 1;
+            }
+            extra[u] = 2 * cost;
+            expanded += extra[u];
+            crate::require(expanded <= 16384, "shader bump expansion exceeded")?;
+        }
         let current = depth[u];
         for &v in &adjacency[u] {
+            ancestors[v] |= ancestors[u] | (1u64 << (u - 1));
             let next = current.checked_add(1).ok_or(Error::Size)?;
             if next > depth[v] {
                 if next > MAX_DEPTH {
@@ -1146,7 +1060,7 @@ mod tests {
         );
         assert!(zero_asset.encode().is_err());
 
-        let incompatible = build(
+        let mut converted = build(
             vec![
                 (
                     1,
@@ -1174,7 +1088,37 @@ mod tests {
             ],
             vec![(1, "fac", 2, "base_color"), (2, "BSDF", 0, "surface")],
         );
-        assert!(incompatible.encode().is_err());
+        assert!(converted.encode().is_ok());
+        // Thin Wall is an integer socket, unlike node settings whose
+        // storage happens to use the same numeric types.
+        converted.links.push(Link {
+            src: 1,
+            out: "fac",
+            dst: 2,
+            inlet: "thin_wall",
+        });
+        assert!(converted.encode().is_ok());
+        converted.links.pop();
+        converted.links[1].src = 1;
+        converted.links[1].out = "fac";
+        assert!(converted.encode().is_err());
+
+        let property_link = build(
+            vec![
+                (1, "value", vec![]),
+                (2, "color", vec![]),
+                (3, "emission", vec![]),
+            ],
+            vec![
+                (1, "value", 2, "value"),
+                (2, "color", 3, "color"),
+                (3, "emission", 0, "surface"),
+            ],
+        );
+        assert!(matches!(
+            property_link.encode(),
+            Err(Error::Invalid("incompatible link"))
+        ));
 
         let orphan = build(
             vec![

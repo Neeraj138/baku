@@ -145,6 +145,7 @@ version = "0.7.5"
 dependencies = [
  "flate2",
  "ruzstd",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -153,6 +154,7 @@ name = "ba-core"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-anim",
  "ba-blend",
  "ba-geonodes-gpu",
  "ba-protocol",

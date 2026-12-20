@@ -9,8 +9,10 @@
 #include "scene/object.h"
 #include "scene/scene.h"
 #include "scene/shader_nodes.h"
+#include "util/hash.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace ba
@@ -42,6 +44,10 @@ Object *instance(Scene &scene, Geometry *geometry, const Instance &i, Object *ex
   if (existing && object->get_geometry() != geometry)
     object->tag_tfm_modified();
   object->set_geometry(geometry);
+  object->name = ustring(i.name.c_str());
+  object->set_color(make_float3(i.color[0], i.color[1], i.color[2]));
+  object->set_alpha(i.color[3]);
+  object->set_random_id(hash_uint2(hash_string(i.name.c_str()), 0));
   object->set_tfm(transform(i.transform));
   object->set_visibility(ray_mask(i.visibility) | PATH_RAY_VISIBILITY_RAYCAST);
   object->tag_update(&scene);
@@ -154,6 +160,13 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool posi
     auto *uv = mesh->attributes.add(ATTR_STD_UV, ustring("UVMap"))->data_for_write<float2>();
     std::memcpy(uv, m.uv.data(), m.uv.size());
   }
+  for (const auto &[name, color] : m.colors) {
+    const auto &[corners, data] = color;
+    auto *attr = mesh->attributes.add(ustring(name.c_str()), TypeRGBA,
+                                      corners ? ATTR_ELEMENT_CORNER : ATTR_ELEMENT_VERTEX);
+    static_assert(sizeof(float4) == 16);
+    std::memcpy(attr->data_for_write<float4>(), data.data(), data.size());
+  }
   if (m.generated)
     generated(*mesh, verts, m.vertices);
   if (existing)
@@ -171,7 +184,8 @@ void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
   float ratio = horizontal ? float(w) / h : float(h) / w;
   float2 extent = horizontal ? make_float2(ratio, 1) : make_float2(1, ratio);
   cam->set_camera_type(CAMERA_PERSPECTIVE);
-  if (c.projection == 2) {
+  const bool ortho = c.projection == 2;
+  if (ortho) {
     extent *= c.ortho / (ratio * 2);
     ratio = c.ortho / 2;
     cam->set_camera_type(CAMERA_ORTHOGRAPHIC);
@@ -182,6 +196,22 @@ void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
   cam->set_viewplane_bottom(offset.y - extent.y);
   cam->set_viewplane_top(offset.y + extent.y);
   cam->set_fov(2 * atanf((.5f * sensor) / c.lens / ratio));
+  if (c.fstop > 0) {
+    const float fstop = std::max(c.fstop, 1e-5f);
+    const float aperture = ortho ? 1.0f / (2.0f * fstop) : (c.lens * 1e-3f) / (2.0f * fstop);
+    require(std::isfinite(aperture) && std::isfinite(aperture / c.aperture_ratio), "invalid camera aperture");
+    cam->set_aperturesize(aperture);
+    cam->set_focaldistance(std::max(c.focus, 1e-5f));
+    cam->set_blades(c.blades);
+    cam->set_bladesrotation(c.blade_rotation);
+    cam->set_aperture_ratio(c.aperture_ratio);
+  } else {
+    cam->set_aperturesize(0.0f);
+    cam->set_focaldistance(0.0f);
+    cam->set_blades(0);
+    cam->set_bladesrotation(0.0f);
+    cam->set_aperture_ratio(1.0f);
+  }
   cam->set_matrix(transform_clear_scale(transform(m) * transform_scale(1, 1, -1)));
   cam->set_nearclip(c.near_clip);
   cam->set_farclip(c.far_clip);
