@@ -1,12 +1,25 @@
 //! Decode only the render settings represented by ba-geonodes-gpu.
 //! Unsupported options abort this object's stack rather than applying a prefix.
-use ba_blend::{Blend, scene::ModifierSummary};
+use ba_blend::{
+    Blend,
+    scene::{ModifierSummary, Object},
+};
 use ba_geonodes_gpu::{
     Array, Bevel, Direction, Displace, Mirror, Modifier, Solidify, Subsurf, Texture,
 };
 use glam::{Mat4, Vec3};
 
-pub(super) fn decode(file: &Blend<'_>, m: &ModifierSummary) -> Option<Modifier> {
+#[path = "modifier_geometry.rs"]
+mod modifier_geometry;
+pub(super) use modifier_geometry::mirror_axis_matrix;
+use modifier_geometry::{bounds_size, fit_length_count, object_offset_matrix};
+
+pub(super) fn decode(
+    file: &Blend<'_>,
+    owner: &Object,
+    mesh: &ba_blend::mesh::Mesh,
+    m: &ModifierSummary,
+) -> Option<Modifier> {
     let v = file.get(m.old)?;
     let flags = if m.kind == "ARRAY" {
         v.int("flags")
@@ -25,43 +38,75 @@ pub(super) fn decode(file: &Blend<'_>, m: &ModifierSummary) -> Option<Modifier> 
             })
         }
         "ArrayModifierData"
-            if v.int("fit_type") == 0
+            if matches!(v.int("fit_type"), 0 | 1)
                 && v.ptr("start_cap") == 0
                 && v.ptr("end_cap") == 0
                 && v.floats::<2>("uv_offset") == [0.; 2]
                 && flags & 2 == 0
-                && v.int("offset_type") & !3 == 0 =>
+                && v.int("offset_type") & !7 == 0 =>
         {
+            let offset_type = v.int("offset_type");
             let offset = |bit, field| {
-                if v.int("offset_type") & bit != 0 {
+                if offset_type & bit != 0 {
                     Vec3::from(v.floats::<3>(field))
                 } else {
                     Vec3::ZERO
                 }
             };
+            let constant = offset(1, "offset");
+            let relative = offset(2, "scale");
+            let offset_ptr = if offset_type & 4 != 0 {
+                v.ptr("offset_ob")
+            } else {
+                0
+            };
+            let object = if offset_ptr != 0 {
+                object_offset_matrix(
+                    Mat4::from_cols_array_2d(&file.object_world(owner.old)?),
+                    Mat4::from_cols_array_2d(&file.object_world(offset_ptr)?),
+                )?
+            } else {
+                Mat4::IDENTITY
+            };
+            let count = if v.int("fit_type") == 0 {
+                m.count?
+            } else {
+                // Later stack entries need bounds from the evaluated cage.
+                if owner.modifiers.iter().find(|v| v.show_render)?.old != m.old {
+                    return None;
+                }
+                let size = bounds_size(mesh)?;
+                fit_length_count(
+                    v.float("length"),
+                    constant + relative * size,
+                    object,
+                    mesh.positions.len(),
+                )?
+            };
             Modifier::Array(Array {
-                count: m.count?,
-                constant: offset(1i64, "offset"),
-                relative: offset(2i64, "scale"),
-                object: Mat4::IDENTITY,
+                count,
+                constant,
+                relative,
+                object,
                 merge: (flags & 1 != 0).then(|| v.float("merge_dist")),
             })
         }
         "MirrorModifierData"
-            if v.ptr("mirror_ob") == 0
-                && v.floats::<2>("uv_offset") == [0.; 2]
+            if v.floats::<2>("uv_offset") == [0.; 2]
                 && v.floats::<2>("uv_offset_copy") == [0.; 2]
                 && flags & (6 | (7 << 8) | (1 << 14)) == 0 =>
         {
+            let axes = m.axes?;
+            let merge = (flags & 128 == 0).then(|| v.float("tolerance"));
             Modifier::Mirror(Mirror {
-                axes: m.axes?,
+                axes,
                 bisect: false,
-                merge: (flags & 128 == 0).then(|| v.float("tolerance")),
+                merge,
             })
         }
         "SolidifyModifierData"
             if v.int("mode") == 0
-                && flags & !3 == 0
+                && flags & !(3 | 32) == 0
                 && v.string("defgrp_name").is_empty()
                 && v.int("mat_ofs") == 0
                 && v.int("mat_ofs_rim") == 0

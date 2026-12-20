@@ -104,6 +104,10 @@ fn corner_point(
     let out = if denom.abs() > 1e-6 {
         let t = (b - a).cross(d_out).dot(normal) / denom;
         a + d_in * t
+    } else if n_in.dot(n_out) > 0.0 {
+        // Straight collinear edges share one offset line; do not double the
+        // width on a duplicated normal.
+        cur + n_in * off_in.max(off_out)
     } else {
         cur + n_in * off_in + n_out * off_out
     };
@@ -145,6 +149,30 @@ fn profile_point(a: Vec3, middle: Vec3, b: Vec3, step: usize, segments: usize) -
 
 fn lerp_uv(a: Uv, b: Uv, t: f32) -> Uv {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+// A corner travels linearly with width. Its signed projected area is
+// quadratic. Limit at the *first* positive root, since a face can invert
+// and invert again before the requested width.
+fn turn_limit(triple: [(Vec3, Vec3); 3], normal: Vec3) -> f32 {
+    let [(p, dp), (q, dq), (r, dr)] = triple.map(|(p, d)| (p.as_dvec3(), d.as_dvec3()));
+    let (u, v) = (q - p, r - q);
+    let (du, dv) = (dq - dp, dr - dq);
+    let n = normal.as_dvec3();
+    let a = du.cross(dv).dot(n);
+    let b = (du.cross(v) + u.cross(dv)).dot(n);
+    let c = u.cross(v).dot(n);
+    let disc = b * b - 4. * a * c;
+    if disc < 0. {
+        return f32::INFINITY;
+    }
+    // Stable quadratic roots; zero denominators yield a non-finite
+    // candidate and the other expression handles a linear polynomial.
+    let h = -0.5 * (b + disc.sqrt().copysign(b));
+    [h / a, c / h]
+        .into_iter()
+        .filter(|&w| w > 0. && w.is_finite())
+        .fold(f64::INFINITY, f64::min) as f32
 }
 
 pub(super) fn apply(
@@ -202,6 +230,10 @@ pub(super) fn apply(
     let faces: Vec<&[u32]> = cage.topology.faces().collect();
     let offsets = &cage.topology.face_offsets;
     let input_uv: &[Uv] = if has_uv { uv.as_slice() } else { &[] };
+    ensure!(
+        input_uv.iter().flatten().all(|x| x.is_finite()),
+        "non-finite bevel UV"
+    );
     let corner_uv = |f: usize, k: usize| -> Uv {
         if has_uv {
             input_uv[offsets[f] as usize + k]
@@ -344,8 +376,13 @@ pub(super) fn apply(
 
     // Unselected incident edges at beveled vertices need one shared boundary
     // point, either where an adjacent face's offset meets the edge or slid
-    // along the edge by the width when no selected edge is adjacent.
-    let mut q_points: HashMap<(u32, usize), QPoint> = HashMap::new();
+    // along the edge by the width when no selected edge is adjacent. Compute
+    // each slide per unit width first so Blender's default overlap clamp can
+    // reduce the offset globally before any vertices are emitted. Without the
+    // paired endpoint constraint, two points on one unselected edge could
+    // cross even though each looks valid individually.
+    let mut q_specs: Vec<(u32, usize, f32)> = Vec::new();
+    let mut edge_slide = vec![[0.0f32; 2]; edges.len()];
     for v in 0..vertex_count {
         if !has_selected[v] {
             continue;
@@ -391,23 +428,15 @@ pub(super) fn apply(
                     normals[f],
                     edges[prev_eid].selected,
                     edges[next_eid].selected,
-                    bevel.width,
+                    1.0,
                 )?;
                 let t = (p - pv).dot(pw - pv) / len2;
-                ensure!(
-                    t.is_finite() && t > 1e-6 && t < 1.0 - 1e-6,
-                    "bevel width overlaps an edge"
-                );
+                ensure!(t.is_finite(), "bevel width overlaps an edge");
                 ts[tc] = t;
                 tc += 1;
             }
-            let t = if tc == 0 {
-                let t = bevel.width / len;
-                ensure!(
-                    t.is_finite() && t > 1e-6 && t < 1.0 - 1e-6,
-                    "bevel width exceeds an edge length"
-                );
-                t
+            let unit_t = if tc == 0 {
+                1.0 / len
             } else {
                 let mut sum = 0.0f32;
                 for &value in &ts[..tc] {
@@ -415,15 +444,136 @@ pub(super) fn apply(
                 }
                 sum / tc as f32
             };
-            let point = pv.lerp(pw, t);
-            ensure!(point.is_finite(), "non-finite bevel point");
-            let id = positions.len() as u32;
-            positions.push(point);
             ensure!(
-                q_points.insert((v32, eid), QPoint { id, t }).is_none(),
-                "duplicate bevel edge point"
+                unit_t.is_finite() && unit_t > 0.0,
+                "bevel width overlaps an edge"
             );
+            q_specs.push((v32, eid, unit_t));
+            edge_slide[eid][usize::from(edge.b == v32)] = unit_t;
         }
+    }
+    const CLAMP_MARGIN: f32 = 1e-5;
+    let mut max_width = bevel.width;
+    for &[a, b] in &edge_slide {
+        let sum = a + b;
+        if sum == 0. {
+            continue;
+        }
+        let limit = (1.0 - CLAMP_MARGIN) / sum;
+        ensure!(
+            limit.is_finite() && limit > 0.0,
+            "bevel width overlaps an edge"
+        );
+        max_width = max_width.min(limit);
+    }
+    // Selected edges shorten from both ends. At acute corners the
+    // projected slide can be greater than the bevel width itself.
+    for edge in &edges {
+        if edge.selected {
+            for side in edge.occ.iter().flatten() {
+                let face = faces[side.face];
+                let n = face.len();
+                let mut slide = 0.;
+                for (i, j, other) in [
+                    (
+                        side.corner,
+                        (side.corner + 1) % n,
+                        (side.corner + n - 1) % n,
+                    ),
+                    ((side.corner + 1) % n, side.corner, (side.corner + 2) % n),
+                ] {
+                    let v = face[i];
+                    let w = face[other];
+                    let adjacent = edge_lookup[&(v.min(w), v.max(w))];
+                    let p = positions[v as usize];
+                    let shift = if edges[adjacent].selected {
+                        corner_point(&positions, face, i, normals[side.face], true, true, 1.)? - p
+                    } else {
+                        // The mixed corner will use the shared point on
+                        // its unselected neighbor. Its *averaged* travel
+                        // must also fit along the selected edge.
+                        let end = usize::from(edges[adjacent].b == v);
+                        (positions[w as usize] - p) * edge_slide[adjacent][end]
+                    };
+                    let axis = positions[face[j] as usize] - p;
+                    slide += (shift.dot(axis) / axis.length_squared()).max(0.);
+                }
+                if slide > 0. {
+                    max_width = max_width.min((1. - CLAMP_MARGIN) / slide);
+                }
+            }
+            let len = (positions[edge.b as usize] - positions[edge.a as usize]).length();
+            ensure!(len > 1e-16, "bevel edge has zero length");
+            let limit = len * 0.5 * (1.0 - CLAMP_MARGIN);
+            ensure!(
+                limit.is_finite() && limit > 0.0,
+                "bevel width overlaps an edge"
+            );
+            max_width = max_width.min(limit);
+        }
+    }
+    // A mixed corner slides along an unselected edge by an averaged
+    // distance. This can rotate the shortened edge across its neighbor
+    // without reversing its projection. Reconstruct the same boundary
+    // paths used below, including the two-point splits at untouched fans.
+    let mut motion = Vec::new();
+    for (f, face) in faces.iter().enumerate() {
+        let n = face.len();
+        let side = |a: u32, b: u32| edge_lookup[&(a.min(b), a.max(b))];
+        if !(0..n).any(|i| edges[side(face[i], face[(i + 1) % n])].selected) {
+            continue;
+        }
+        motion.clear();
+        for (i, &v) in face.iter().enumerate() {
+            let p = positions[v as usize];
+            let prev = face[(i + n - 1) % n];
+            let next = face[(i + 1) % n];
+            let (ep, en) = (side(v, prev), side(v, next));
+            let (sp, sn) = (edges[ep].selected, edges[en].selected);
+            if sp && sn {
+                motion.push((
+                    p,
+                    corner_point(&positions, face, i, normals[f], true, true, 1.)? - p,
+                ));
+            } else if has_selected[v as usize] {
+                for (edge, w) in [(ep, prev), (en, next)] {
+                    if !edges[edge].selected {
+                        let t = edge_slide[edge][usize::from(edges[edge].b == v)];
+                        motion.push((p, (positions[w as usize] - p) * t));
+                    }
+                }
+            } else {
+                motion.push((p, Vec3::ZERO));
+            }
+        }
+        for i in 0..motion.len() {
+            let triple = std::array::from_fn(|j| motion[(i + j) % motion.len()]);
+            max_width = max_width.min((1. - CLAMP_MARGIN) * turn_limit(triple, normals[f]));
+        }
+    }
+    let width = bevel.width.min(max_width);
+    ensure!(
+        width.is_finite() && width > 0.0,
+        "bevel width overlaps an edge"
+    );
+    let mut q_points: HashMap<(u32, usize), QPoint> = HashMap::new();
+    for &(v32, eid, unit_t) in &q_specs {
+        let t = unit_t * width;
+        ensure!(
+            t.is_finite() && t > 0.0 && t < 1.0,
+            "bevel width overlaps an edge"
+        );
+        let edge = &edges[eid];
+        let pv = positions[v32 as usize];
+        let pw = positions[edge.other(v32) as usize];
+        let point = pv.lerp(pw, t);
+        ensure!(point.is_finite(), "non-finite bevel point");
+        let id = positions.len() as u32;
+        positions.push(point);
+        ensure!(
+            q_points.insert((v32, eid), QPoint { id, t }).is_none(),
+            "duplicate bevel edge point"
+        );
     }
 
     let mut cap_order = vec![None; vertex_count];
@@ -447,7 +597,7 @@ pub(super) fn apply(
             let sp = edges[ep].selected;
             let sn = edges[en].selected;
             if sp && sn {
-                let p = corner_point(&positions, face, k, normals[f], true, true, bevel.width)?;
+                let p = corner_point(&positions, face, k, normals[f], true, true, width)?;
                 let id = positions.len() as u32;
                 positions.push(p);
                 cap_order[v as usize] = Some(id);
@@ -667,8 +817,6 @@ pub(super) fn apply(
             };
             ensure!(uv.iter().all(|x| x.is_finite()), "non-finite bevel UV");
             uvs.push(uv);
-            uv_sum[vid as usize] += Vec2::from(uv);
-            uv_count[vid as usize] += 1;
         }
         out_faces.push(OutFace {
             verts: poly,
@@ -818,6 +966,57 @@ mod tests {
             engine.upload(&vec![1u32; faces_n]).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn acute_unselected_neighbor_cannot_invert_short_selected_edge() -> Result<()> {
+        // Extrude a skew quadrilateral down 10 units. The first two
+        // walls are vertical, the others slope outwards by 45 degrees.
+        let a = 10. * 26f32.sqrt();
+        let b = 918. + 10. * 185f32.sqrt();
+        let y2 = (b - 8.) / 91.;
+        let y3 = (b + 8. * a) / 51.;
+        let positions = [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [101., 10., 0.],
+            [90., 18., 0.],
+            [-a, 0., -10.],
+            [1., 0., -10.],
+            [1. + 10. * y2, y2, -10.],
+            [5. * y3 - a, y3, -10.],
+        ]
+        .map(Vec3::from);
+        let mut faces = vec![vec![0, 1, 2, 3], vec![7, 6, 5, 4]];
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            faces.push(vec![i, i + 4, j + 4, j]);
+        }
+        let cage = cage_from(&positions, &faces, &[]);
+        let out = apply(
+            &Engine::cpu(),
+            &cage,
+            &mut Vec::new(),
+            &Bevel::edges(0.4, 1),
+            PI / 3.,
+            &mut 100_000,
+        )?;
+        let top = out.topology.faces().next().unwrap();
+        let points = out.positions.cpu()?;
+        let (a, b) = (points[top[0] as usize], points[top[1] as usize]);
+        assert!(a.x < b.x, "inverted top edge {a:?} -> {b:?}");
+        assert!(a.y > 0. && b.y > 0.);
+        let vertex = |i: usize| points[top[i % top.len()] as usize].truncate().as_dvec3();
+        for i in 0..top.len() {
+            let (prev, cur, next) = (vertex(i), vertex(i + 1), vertex(i + 2));
+            let turn = (cur - prev).cross(next - cur).z;
+            assert!(
+                turn > 0.,
+                "inverted top corner: {prev:?}, {cur:?}, {next:?}, turn={turn}"
+            );
+        }
+        assert!(b.x > 5. * b.y, "crossed the unselected wall: {b:?}");
+        Ok(())
     }
 
     #[test]
@@ -1051,6 +1250,99 @@ mod tests {
         assert_eq!(out.topology.face_count(), cage.topology.face_count());
         assert_eq!(out.vertex_count(), cage.vertex_count());
         assert_eq!(uv, expected_uv);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_and_tiny_widths_are_clamped_or_accepted() -> Result<()> {
+        let engine = Engine::cpu();
+        let (positions, faces) = subdivided_cube();
+        let cage = cage_from(&positions, &faces, &vec![[0.0, 0.0]; positions.len()]);
+        let mut uv = Vec::new();
+        let mut budget = usize::MAX;
+        let out = apply(
+            &engine,
+            &cage,
+            &mut uv,
+            &Bevel::edges(10.0, 2),
+            30.0_f32.to_radians(),
+            &mut budget,
+        )?;
+        out.validate()?;
+        let p = out.positions.cpu()?;
+        assert!(
+            p.iter().all(|v| {
+                v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.w.is_finite()
+            })
+        );
+        assert!(p.iter().all(|v| v.truncate().abs().max_element() < 2.0));
+        let mut tiny_uv = Vec::new();
+        let mut budget = usize::MAX;
+        let tiny = apply(
+            &engine,
+            &cage,
+            &mut tiny_uv,
+            &Bevel::edges(1e-8, 1),
+            30.0_f32.to_radians(),
+            &mut budget,
+        )?;
+        tiny.validate()?;
+        assert!(tiny.topology.face_count() > faces.len());
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_corner_uv_seams_and_face_winding() -> Result<()> {
+        let engine = Engine::cpu();
+        let positions = vec![
+            Vec3::new(0., 0., 0.),
+            Vec3::new(1., 0., 0.),
+            Vec3::new(1., 1., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(0., 0., 1.),
+            Vec3::new(1., 0., 1.),
+            Vec3::new(1., 1., 1.),
+            Vec3::new(0., 1., 1.),
+        ];
+        let faces = vec![
+            vec![0, 3, 2, 1],
+            vec![4, 5, 6, 7],
+            vec![0, 1, 5, 4],
+            vec![3, 7, 6, 2],
+            vec![0, 4, 7, 3],
+            vec![1, 2, 6, 5],
+        ];
+        let corner_uv: Vec<[f32; 2]> = (0..24)
+            .map(|i| [i as f32 * 0.125 + 0.01, (i % 5) as f32 * 0.2])
+            .collect();
+        let cage = cage_from(&positions, &faces, &[[0.0, 0.0]; 8]);
+        let mut uv = corner_uv.clone();
+        let mut budget = usize::MAX;
+        let out = apply(
+            &engine,
+            &cage,
+            &mut uv,
+            &Bevel::edges(0.1, 2),
+            30.0_f32.to_radians(),
+            &mut budget,
+        )?;
+        out.validate()?;
+        assert_eq!(uv.len(), out.topology.indices.len());
+        let p = out.positions.cpu()?;
+        let points: Vec<Vec3> = p.iter().map(|v| v.truncate()).collect();
+        // Rebuilt source faces keep their corner UV islands and winding.
+        let out_faces: Vec<&[u32]> = out.topology.faces().collect();
+        for (f, face) in faces.iter().enumerate() {
+            let got = out_faces[f];
+            assert_eq!(got.len(), face.len());
+            for k in 0..face.len() {
+                let offset = out.topology.face_offsets[f] as usize + k;
+                assert_eq!(uv[offset], corner_uv[f * 4 + k]);
+            }
+            let original = face_normal(&positions, face)?;
+            let rebuilt = face_normal(&points, got)?;
+            assert!(original.dot(rebuilt) > 0.99);
+        }
         Ok(())
     }
 }

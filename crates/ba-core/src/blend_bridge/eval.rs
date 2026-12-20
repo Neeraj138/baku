@@ -5,8 +5,16 @@
 mod boolean;
 #[path = "clouds.rs"]
 mod clouds;
+#[path = "deform.rs"]
+mod deform;
 #[path = "even_shell.rs"]
 mod even_shell;
+#[path = "grid_bevel.rs"]
+mod grid_bevel;
+#[path = "node_curve.rs"]
+mod node_curve;
+#[path = "nonmesh.rs"]
+pub(super) mod nonmesh;
 #[path = "selective_bevel.rs"]
 mod selective_bevel;
 #[path = "subdivision.rs"]
@@ -109,9 +117,18 @@ fn all_edges_selected(cage: &Cage, angle: f32) -> Result<bool> {
 
 enum Step {
     Geometry(Modifier, Option<f32>),
-    EvenShell(Solidify),
+    Reflection(glam::Mat4, Option<f32>),
+    Shell {
+        op: Solidify,
+        even: bool,
+        flip: bool,
+    },
     Clouds(clouds::Clouds),
-    Triangulate { min: usize, quad: i64, ngon: i64 },
+    Triangulate {
+        min: usize,
+        quad: i64,
+        ngon: i64,
+    },
     Boolean(boolean::Operand),
 }
 
@@ -188,6 +205,60 @@ fn triangulate(
     )
 }
 
+// Unlike array welding, a mirror can merge only a vertex with its own
+// reflection. Even two arbitrarily close vertices on a seam stay distinct.
+fn reflect(
+    engine: &Engine,
+    cage: &Cage,
+    uv: &mut Vec<[f32; 2]>,
+    matrix: glam::Mat4,
+    tolerance: Option<f32>,
+) -> Result<Cage> {
+    ensure!(
+        tolerance.is_none_or(|t| t.is_finite() && t >= 0.),
+        "invalid mirror tolerance"
+    );
+    let mut positions = cage.positions.cpu()?.to_vec();
+    let mut remap = Vec::with_capacity(positions.len());
+    for i in 0..positions.len() {
+        let p = positions[i];
+        let q = matrix * p;
+        ensure!(q.is_finite(), "invalid reflected point");
+        if tolerance.is_some_and(|t| p.distance_squared(q) < t * t) {
+            positions[i] = p.lerp(q, 0.5);
+            remap.push(i as u32);
+        } else {
+            remap.push(positions.len() as u32);
+            positions.push(q);
+        }
+    }
+    let mut topology = (*cage.topology).clone();
+    let mut mirrored = Vec::new();
+    for (f, face) in cage.topology.faces().enumerate() {
+        let offset = cage.topology.face_offsets[f] as usize;
+        mirrored.clear();
+        for i in std::iter::once(0).chain((1..face.len()).rev()) {
+            mirrored.push(remap[face[i] as usize]);
+            if !uv.is_empty() {
+                uv.push(uv[offset + i]);
+            }
+        }
+        topology.push(&mirrored);
+    }
+    let owners: Vec<_> = (0..cage.topology.face_count() as u32)
+        .cycle()
+        .take(2 * cage.topology.face_count())
+        .collect();
+    Cage::from_parts(
+        engine,
+        engine.upload(&positions)?,
+        engine.upload(&[])?,
+        topology,
+        ba_geonodes_gpu::gather(engine, &cage.materials, &owners)?,
+        ba_geonodes_gpu::gather(engine, &cage.smooth, &owners)?,
+    )
+}
+
 fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
     // Charge every stage before allocating, including unsuccessful attempts.
     charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
@@ -225,6 +296,11 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
     )?;
     for (index, step) in stack.iter().enumerate() {
         match step {
+            Step::Reflection(matrix, tolerance) => {
+                charge_factor(2, &cage, remaining)?;
+                cage = reflect(&engine, &cage, &mut uv, *matrix, *tolerance)?;
+                cage.validate()?;
+            }
             Step::Triangulate { min, quad, ngon } => {
                 let corners = cage
                     .topology
@@ -250,9 +326,17 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 );
                 continue;
             }
-            Step::EvenShell(op) => {
+            Step::Shell { op, even, flip } => {
                 charge_factor(6, &cage, remaining)?;
-                let next = even_shell::apply(&engine, &cage, op)?;
+                let next = if *even {
+                    if *flip {
+                        even_shell::apply_with_flip(&engine, &cage, op, true)?
+                    } else {
+                        even_shell::apply(&engine, &cage, op)?
+                    }
+                } else {
+                    op.apply_flipped(&engine, &cage)?
+                };
                 next.validate()?;
                 if !uv.is_empty() {
                     uv = corner_uv::remap(&Modifier::Solidify(op.clone()), &cage, &next, &uv)?;
@@ -351,6 +435,27 @@ pub(super) fn lower(
     if armature {
         active.next();
     }
+    let mut replacement = None;
+    if !armature && let Some(m) = active.peek() {
+        if matches!(m.kind.as_str(), "EDGE_SPLIT" | "SIMPLE_DEFORM") {
+            charge(remaining, mesh.corner_verts.len().max(mesh.positions.len()))?;
+            replacement =
+                Some(deform::apply(file, m.old, mesh).context("unsupported deformation")?);
+            active.next();
+        } else if m.kind == "NODES" {
+            let (mut generated, material) = node_curve::evaluate(file, m.old, remaining)
+                .context("unsupported geometry nodes")?;
+            let slot = object
+                .material_slots
+                .iter()
+                .position(|s| s.material == material)
+                .context("missing generated material")?;
+            generated.material_indices = vec![slot as i32; generated.face_count()];
+            replacement = Some(generated);
+            active.next();
+        }
+    }
+    let mesh = replacement.as_mut().unwrap_or(mesh);
     let mut stack = Vec::new();
     for m in active {
         ensure!(stack.len() < 32, "modifier stack limit");
@@ -376,12 +481,37 @@ pub(super) fn lower(
             stack.push(Step::Clouds(settings));
             continue;
         }
-        let op = modifiers::decode(file, m).context("unsupported modifier")?;
+        let op = modifiers::decode(file, object, mesh, m).context("unsupported modifier")?;
         let raw = file.get(m.old).context("missing modifier")?;
-        if let Modifier::Solidify(ref shell) = op
-            && raw.int("flag") & 2 != 0
+        if let Modifier::Mirror(ref mirror) = op
+            && raw.ptr("mirror_ob") != 0
         {
-            stack.push(Step::EvenShell(shell.clone()));
+            let owner = file
+                .object_world(object.old)
+                .context("unsupported mirror owner")?;
+            let reference = file
+                .object_world(raw.ptr("mirror_ob"))
+                .context("unsupported mirror parent")?;
+            for (axis, enabled) in mirror.axes.into_iter().enumerate() {
+                if enabled {
+                    ensure!(stack.len() < 32, "modifier stack limit");
+                    let matrix = modifiers::mirror_axis_matrix(
+                        glam::Mat4::from_cols_array_2d(&owner),
+                        glam::Mat4::from_cols_array_2d(&reference),
+                        axis,
+                    )
+                    .context("invalid reflection")?;
+                    stack.push(Step::Reflection(matrix, mirror.merge));
+                }
+            }
+        } else if let Modifier::Solidify(ref shell) = op
+            && raw.int("flag") & (2 | 32) != 0
+        {
+            stack.push(Step::Shell {
+                op: shell.clone(),
+                even: raw.int("flag") & 2 != 0,
+                flip: raw.int("flag") & 32 != 0,
+            });
         } else {
             let angle = (m.kind == "BEVEL" && raw.int("lim_flags") & 8 != 0)
                 .then(|| raw.float("bevel_angle"));
@@ -416,6 +546,15 @@ fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> R
         return geometry::lower(mesh, slots.to_vec());
     }
     ensure!(!mesh.corner_verts.is_empty(), "empty modifier cage");
+    if let [Step::Geometry(Modifier::Bevel(bevel), Some(angle))] = stack
+        && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
+        && (2..=3).contains(&bevel.segments)
+        && mesh.corner_verts.len().saturating_mul(16) <= (*remaining).min(MAX_CORNERS)
+        && let Some(grid) = grid_bevel::apply(mesh, bevel.width, bevel.segments as usize, *angle)
+    {
+        charge(remaining, mesh.corner_verts.len() * 16)?;
+        return geometry::lower(&grid, slots.to_vec());
+    }
     let mut evaluated = polygon_mesh(mesh, stack, remaining)?;
     if let [Step::Geometry(Modifier::Subsurf(s), _)] = stack
         && s.levels == 1
@@ -428,6 +567,37 @@ fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_mirror_welds_only_corresponding_seam_vertices() -> Result<()> {
+        let mesh = Mesh {
+            positions: vec![[1.001, 0., 0.], [1.001, 0.001, 0.], [2., 0., 0.]],
+            face_offsets: vec![0, 3],
+            corner_verts: vec![0, 1, 2],
+            uvs: vec![[0., 0.], [0., 1.], [1., 0.]].into(),
+            ..Default::default()
+        };
+        let matrix = modifiers::mirror_axis_matrix(
+            glam::Mat4::IDENTITY,
+            glam::Mat4::from_translation(Vec3::X),
+            0,
+        )
+        .unwrap();
+        let out = polygon_mesh(&mesh, &[Step::Reflection(matrix, Some(0.01))], &mut 64)?;
+        assert_eq!(
+            out.positions,
+            [[1., 0., 0.], [1., 0.001, 0.], [2., 0., 0.], [0., 0., 0.]]
+        );
+        assert_eq!(out.corner_verts, [0, 1, 2, 0, 3, 1]);
+        assert_eq!(out.uvs[4], mesh.uvs[2]);
+        assert_eq!(
+            polygon_mesh(&mesh, &[Step::Reflection(matrix, Some(0.))], &mut 64)?
+                .positions
+                .len(),
+            6
+        );
+        Ok(())
+    }
 
     #[test]
     fn rounded_cuboid_has_spherical_corners_and_no_flat_caps() -> Result<()> {
@@ -534,11 +704,15 @@ mod tests {
             uvs: vec![[0., 0.], [1., 0.], [0., 1.]].into(),
             ..Mesh::default()
         };
-        let steps = [Step::EvenShell(Solidify {
-            thickness: 0.2,
-            offset: 0.0,
-            rim: true,
-        })];
+        let steps = [Step::Shell {
+            even: true,
+            flip: false,
+            op: Solidify {
+                thickness: 0.2,
+                offset: 0.0,
+                rim: true,
+            },
+        }];
         let mut budget = 1000;
         let output = polygon_mesh(&mesh, &steps, &mut budget)?;
         assert_eq!(output.positions.len(), 6);
@@ -549,3 +723,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track5a.rs"]
+mod pbt_parity_track5a;
