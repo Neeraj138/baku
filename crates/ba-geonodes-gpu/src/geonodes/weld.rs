@@ -236,8 +236,6 @@ pub fn merge_by_distance(e: &Engine, m: &Mesh, distance: f32) -> Result<Mesh> {
 }
 
 fn cpu_weld_representatives(positions: &[Vec4], distance: f32) -> Result<Vec<u32>> {
-    use std::collections::HashMap;
-
     let n = positions.len();
 
     let cell_of = |p: Vec4| -> (i32, i32, i32) {
@@ -248,7 +246,8 @@ fn cpu_weld_representatives(positions: &[Vec4], distance: f32) -> Result<Vec<u32
         )
     };
 
-    let mut cells: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
+    let mut cells: crate::det::DetHashMap<(i32, i32, i32), Vec<u32>> =
+        crate::det::DetHashMap::default();
     for (i, p) in positions.iter().enumerate() {
         cells.entry(cell_of(*p)).or_default().push(i as u32);
     }
@@ -267,8 +266,10 @@ fn cpu_weld_representatives(positions: &[Vec4], distance: f32) -> Result<Vec<u32
                         cz.wrapping_add(dz),
                     )) {
                         for &j in list {
+                            // Each cell is filled in increasing index
+                            // order. Later candidates cannot win either.
                             if j >= best {
-                                continue;
+                                break;
                             }
                             let q = positions[j as usize];
                             let ox = q.x - p.x;
