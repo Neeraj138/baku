@@ -83,7 +83,7 @@ impl Driver {
                 client_nonce: [0; 16],
             }
         };
-        let (_, cloud) = self.home.authenticate(lane.id, message, Vec::new())?;
+        let (_, cloud) = self.home.authenticate(lane.id, message, Vec::new(), false)?;
         self.epoch += 1;
         lane.owner.epoch = self.epoch;
         self.home.register(
@@ -93,6 +93,7 @@ impl Driver {
             PeerLink::Controlled,
             ("fixture".into(), "linux".into()),
             cloud,
+            None,
             None,
         )
     }
@@ -140,6 +141,7 @@ impl Driver {
                 client_nonce: [0; 16],
             },
             Vec::new(),
+            false,
         )?;
         self.epoch += 1;
         lane.owner.epoch = self.epoch;
@@ -157,6 +159,7 @@ impl Driver {
             link,
             ("fixture".into(), "linux".into()),
             cloud,
+            None,
             None,
         )
     }
