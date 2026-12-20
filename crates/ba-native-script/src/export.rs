@@ -2,13 +2,14 @@
 
 use crate::{Document, Light, Object, Transform};
 use anyhow::Result;
+use anyhow::ensure;
 use ba_blend::{
     Blend, Compression, Endian,
     writer::{Geometry as BlendGeometry, MeshObject, Scene, Shader, Transform as BlendTransform},
 };
-use glam::Mat4;
+use glam::{DVec3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
     let materials: Vec<Shader> = doc
@@ -40,13 +41,33 @@ pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
             },
             None => None,
         };
+        let mut geometry = blend_geometry(object, slot)?;
+        geometry.uvs = crate::studio::uv(&doc.studio, object);
+        if let Some(faces) = crate::polygons::faces(doc, &object.name)? {
+            geometry.face_offsets.clear();
+            geometry.face_offsets.push(0);
+            geometry.corner_verts.clear();
+            geometry.material_indices.truncate(faces.len());
+            if !geometry.uvs.is_empty() {
+                geometry.uvs = vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+            }
+            for face in faces {
+                for i in face {
+                    geometry.corner_verts.push(i32::try_from(i)?);
+                }
+                geometry
+                    .face_offsets
+                    .push(i32::try_from(geometry.corner_verts.len())?);
+            }
+        }
         meshes.push(MeshObject {
             name: object.name.clone(),
             transform: blend_transform(&object.transform),
-            geometry: blend_geometry(object, slot)?,
+            geometry,
         });
     }
 
+    let extras = crate::extra::reserve(&doc.studio, &mut meshes)?;
     let defaults = Scene::default();
     let (camera, lens) = match &doc.camera {
         Some(camera) => (blend_transform(&camera.transform), camera.lens),
@@ -66,15 +87,33 @@ pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
         light_color,
         world_color: defaults.world_color,
     };
-    let raw = scene.encode(Compression::Raw)?;
-    let mut file = Blend::parse(&raw)?;
+    let raw = crate::extra::expand(scene.encode(Compression::Raw)?, &extras)?;
+
+    drop(scene);
+    let mut file = Blend::from_reader(raw.as_slice(), raw.len())?;
+    drop(raw);
     if let Some(light) = &doc.light {
         patch_light(&mut file, light)?;
+    }
+    crate::fixed::write(&mut file, &doc.studio)?;
+    crate::studio::visibility(&mut file, &doc.studio)?;
+    let nodes = crate::action_blocks::nodes::write(&file, &doc.studio)?;
+    if nodes.is_some()
+        || doc.studio["curves"]
+            .as_array()
+            .is_some_and(|curves| !curves.is_empty())
+    {
+        let raw = crate::action_blocks::write(
+            nodes.unwrap_or_else(|| file.as_bytes().to_vec()),
+            &doc.studio["curves"],
+        )?;
+        drop(file);
+        return Ok(Blend::parse(&raw)?.to_bytes(Compression::Zstd)?);
     }
     Ok(file.to_bytes(Compression::Zstd)?)
 }
 
-fn blend_transform(transform: &Transform) -> BlendTransform {
+pub(crate) fn blend_transform(transform: &Transform) -> BlendTransform {
     BlendTransform {
         location: transform.location,
         rotation: transform.rotation,
@@ -559,6 +598,97 @@ pub(crate) fn glb(doc: &Document) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn degenerate_face(a: DVec3, b: DVec3, c: DVec3) -> bool {
+    let (ab, ac, bc) = (b - a, c - a, c - b);
+    let scale = ab
+        .length_squared()
+        .max(ac.length_squared())
+        .max(bc.length_squared());
+    ab.cross(ac).length() <= 64. * f64::EPSILON * scale
+}
+
+pub(crate) fn glb_stats(doc: &Document, path: &Path, bytes: usize) -> Result<Value> {
+    let c = axis_conversion();
+    let (mut min, mut max) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+    let (mut objects, mut vertices, mut triangles, mut degenerate, mut non_manifold) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    for object in &doc.meshes {
+        let g = &object.geometry;
+        if g.indices.is_empty() {
+            continue;
+        }
+        let matrix = c * object.transform.matrix() * c.transpose();
+        let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+        let t = if translation.to_array() == [0.0, 0.0, 0.0] {
+            Vec3::ZERO
+        } else {
+            translation
+        };
+        let r = if rotation.to_array() == [0.0, 0.0, 0.0, 1.0] {
+            Quat::IDENTITY
+        } else {
+            rotation.normalize()
+        };
+        let s = if scale.to_array() == [1.0, 1.0, 1.0] {
+            Vec3::ONE
+        } else {
+            scale
+        };
+        let world = Mat4::from_scale_rotation_translation(s, r, t).as_dmat4();
+        let origin = world.w_axis.truncate();
+        let mut welded = HashMap::new();
+        let mut edges = HashMap::new();
+        let mut points = Vec::with_capacity(g.positions.len());
+        for p in &g.positions {
+            let yup = DVec3::new(f64::from(p[0]), f64::from(p[2]), f64::from(-p[1]));
+            let local = world.transform_vector3(yup);
+            let world_p = origin + local;
+            ensure!(world_p.is_finite(), "non-finite GLB position");
+            min = min.min(world_p);
+            max = max.max(world_p);
+            let key = local
+                .to_array()
+                .map(|v| if v == 0. { 0 } else { v.to_bits() });
+            let next = welded.len();
+            points.push((local, *welded.entry(key).or_insert(next)));
+        }
+        vertices += points.len();
+        triangles += g.indices.len();
+        for &[i, j, k] in &g.indices {
+            let (a, u) = points[i as usize];
+            let (b, v) = points[j as usize];
+            let (c_pt, w) = points[k as usize];
+            if degenerate_face(a, b, c_pt) {
+                degenerate += 1;
+            }
+            let mut sides = [(u, v), (v, w), (w, u)].map(|(x, y)| (x.min(y), x.max(y)));
+            sides.sort_unstable();
+            for (idx, &side) in sides.iter().enumerate() {
+                if side.0 != side.1 && (idx == 0 || sides[idx - 1] != side) {
+                    *edges.entry(side).or_insert(0usize) += 1;
+                }
+            }
+        }
+        objects += 1;
+        non_manifold += edges.values().filter(|&&uses| uses != 2).count();
+    }
+    ensure!(triangles > 0, "no triangles in exported scene");
+    Ok(json!({
+        "path": path,
+        "bytes": bytes,
+        "objects": objects,
+        "vertices": vertices,
+        "triangles": triangles,
+        "bounds_yup": {
+            "min": min.to_array(),
+            "max": max.to_array(),
+            "size": (max - min).to_array(),
+        },
+        "degenerate_tris": degenerate,
+        "non_manifold_edges": non_manifold,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +698,7 @@ mod tests {
 
     fn sample(light_kind: &str) -> Document {
         Document {
+            studio: serde_json::Value::Null,
             active: None,
             revision: 1,
             meshes: vec![Object {
