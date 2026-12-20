@@ -43,6 +43,11 @@ fn main() {
 
 fn run() -> i32 {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, binary] = argv.as_slice()
+        && cmd == "__cycles_serve"
+    {
+        return i32::from(native::warm::serve(std::path::Path::new(binary)).is_err());
+    }
     // A bare version probe needs only the compiled-in release string.
     if matches!(argv.as_slice(), [arg] if matches!(arg.as_str(), "-V" | "--version" | "version")) {
         return version();
@@ -117,6 +122,7 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Update(args) => update::run(&globals, &args),
         Invocation::Changelog(args) => changelog::run(&globals, &args),
         Invocation::Guide => {
+            out::print_text(registry_cmds::STUDIO);
             out::print_text(&ba_spec::guide::guide());
             0
         }
@@ -154,8 +160,8 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "image" => image::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "texture" => texture::run(&globals, &args),
-        Invocation::Run { cmd, args } if globals.native && cmd == "status" && args.is_empty() => {
-            run_command(&globals, "session.info", &[])
+        Invocation::Run { cmd, args } if cmd == "status" && args.is_empty() => {
+            run_command(&globals, "status", &[])
         }
         // The task system's words exist only while config `tasks` is on (plus the farm view of
         // `status` when config `farm` is); the config is read for them alone.
@@ -178,7 +184,10 @@ fn dispatch(argv: &[String]) -> i32 {
 }
 
 fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
-    let command = if command == "lint" {
+    let status = command == "status" && tokens.is_empty();
+    let command = if status {
+        "session.info"
+    } else if command == "lint" {
         "scene.lint"
     } else {
         command
@@ -194,7 +203,12 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         return registry_cmds::describe(globals, &[command.to_string()]);
     }
 
-    let Some(spec) = ba_spec::SpecRegistry::find_command(command) else {
+    let spec = if command == "bake" {
+        Some(native::bake_spec())
+    } else {
+        ba_spec::SpecRegistry::find_command(command)
+    };
+    let Some(spec) = spec else {
         let error = registry_cmds::unknown_command(command);
         out::print_error(&error, globals.pretty);
         return error.exit;
@@ -239,17 +253,68 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     }
 
-    if globals.native
-        && let Some(exit) = native::dispatch(globals, command, &params)
-    {
-        return exit;
+    // Normalize the same unambiguous scalar strings as the daemon. Keep
+    // deprecated keys intact for the daemon's existing warning path.
+    ba_spec::coerce_params(&mut params, &spec.params_schema);
+    if matches!(
+        command,
+        "bake"
+            | "session.open"
+            | "session.save"
+            | "export.glb"
+            | "render.frame"
+            | "render.sequence"
+    ) {
+        for key in ["path", "out_dir"] {
+            if let Some(path) = params[key].as_str()
+                && path.starts_with('~')
+            {
+                params[key] = serde_json::json!(ba_protocol::platform::expand_home(path));
+            }
+        }
     }
+    if command == "bake"
+        && let Some(path) = params["path"].as_str()
+        && let Ok(path) = std::path::absolute(path)
+    {
+        params["path"] = serde_json::json!(path);
+    }
+    native::dispatch(globals, command, &params, status, || {
+        if command == "bake" {
+            let script = ba_spec::SpecRegistry::find_command("script.run").unwrap();
+            let request =
+                serde_json::json!({"code":include_str!("native/legacy_bake.js"),"params":params});
+            return daemon_command(globals, "script.run", request, &script, false);
+        }
+        daemon_command(globals, command, params.clone(), &spec, status)
+    })
+}
+
+fn daemon_command(
+    globals: &Globals,
+    command: &str,
+    mut params: Value,
+    spec: &ba_spec::CommandSpec,
+    status: bool,
+) -> i32 {
+    let annotate = |value: &mut Value| -> Result<(), CliError> {
+        if status {
+            let owner = session::resolve_for_call(globals, session::Start::Disabled)?;
+            native::daemon_status(globals, value, &owner)
+                .map_err(|e| CliError::connection(e.to_string()))?;
+        }
+        Ok(())
+    };
     let image_paths = image::CallerPaths::resolve(command, &mut params);
     ba_ext::Policy::forward(command, &mut params);
     // One keyed creation, or a command on a session still pending its reset, goes through the
     // shared logical path; every other call keeps the CLI's direct daemon flow.
     match session::logical_dispatch(globals, command, &params) {
         Ok(Some(mut value)) => {
+            if let Err(e) = annotate(&mut value) {
+                out::print_error(&e, globals.pretty);
+                return e.exit;
+            }
             if let Some(paths) = &image_paths {
                 paths.restore(&mut value);
             }
@@ -346,6 +411,10 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             .and_then(|_| session::call_logical(globals, name, command, &params, None));
         return match retried {
             Ok(mut value) => {
+                if let Err(e) = annotate(&mut value) {
+                    out::print_error(&e, globals.pretty);
+                    return e.exit;
+                }
                 if restarted && let Some(obj) = value.as_object_mut() {
                     obj.insert("_restarted_stale_daemon".into(), Value::Bool(true));
                 }
@@ -398,6 +467,11 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         Ok(response) if response.ok => {
             let build = response.build.clone();
             let mut value = response.result.unwrap_or(Value::Null);
+            if status && let Err(e) = native::daemon_status(globals, &mut value, &resolved) {
+                let error = CliError::connection(e.to_string());
+                out::print_error(&error, globals.pretty);
+                return error.exit;
+            }
             if let Some(paths) = &image_paths {
                 paths.restore(&mut value);
             }
@@ -521,7 +595,7 @@ fn run_session_list(globals: &Globals, args: &[String]) -> i32 {
             }
         }
     }
-    match session::list_logical(globals) {
+    match session::list_logical(globals).and_then(|v| native::list(globals, v)) {
         Ok(value) => {
             out::print_json(&value, pretty);
             0
@@ -631,6 +705,13 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
         }
     }
 
+    let local = match native::admin(globals, &operation, &name, all) {
+        Ok(local) => local,
+        Err(e) => {
+            out::print_error(&e, globals.pretty);
+            return e.exit;
+        }
+    };
     let result: Result<Value, CliError> = match operation.as_str() {
         "list" => Ok(session::list_sessions(&paths)),
         "start" => session::ensure_session(&paths, &name, session::Start::Auto)
@@ -650,7 +731,26 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
         ),
     };
     match result {
-        Ok(value) => {
+        Ok(mut value) => {
+            if operation == "stop"
+                && let Err(e) = native::after_stop(globals, &name, all)
+            {
+                out::print_error(&e, globals.pretty);
+                return e.exit;
+            }
+            if !local.is_empty() {
+                if all {
+                    value["stopped_count"] = serde_json::json!(
+                        value["stopped_count"].as_u64().unwrap_or(0) + local.len() as u64
+                    );
+                    if let Some(sessions) = value["sessions"].as_array_mut() {
+                        sessions.extend(local.into_iter().map(|id|serde_json::json!({"session_id":id,"stopped":true,"engine":"ba-core"})));
+                    }
+                } else {
+                    value =
+                        serde_json::json!({"session_id":name,"stopped":true,"engine":"ba-core"});
+                }
+            }
             out::print_json(&value, globals.pretty);
             0
         }
