@@ -37,6 +37,11 @@ pub trait Renderer: Send + Sync + 'static {
     fn bsg1(&self) -> Option<crate::bsg::Capabilities> {
         None
     }
+    /// Whether the admitted renderer is still resident and can safely load
+    /// another sealed scene. Only the launcher owns that lifecycle.
+    fn warm_after_offer(&self) -> bool {
+        false
+    }
     fn retire(&self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
@@ -708,6 +713,9 @@ impl<R: Renderer> Worker<R> {
         if !self.outbox.is_empty() {
             self.flush_outbox_direct(link).await?;
         }
+        // Report the empty outbox once per connection. Home can reclaim a
+        // dead epoch before the cold probe; retries must not clear Yielded.
+        link.send(Message::Warming).await?;
         let mut previous = None;
         let mut warmed = false;
         let mut pressure = tokio::time::interval(Duration::from_millis(250));
@@ -866,17 +874,14 @@ impl<R: Renderer> Worker<R> {
                         self.leases(link, &mut work).await
                     }
                     .await;
-                    // Keep a successful standalone session across offers.
-                    // All other outcomes (disconnect, cancellation, pressure)
-                    // still retire the child before the lane can be reused.
-                    if self.renderer.bsg1().is_none()
-                        || !matches!(result, Ok(LeasesOutcome::Committed))
-                    {
+                    // Retain a healthy scene-switching child only after a clean
+                    // release. Pressure can retire it even during a successful
+                    // upload; never infer readiness from the receipt alone.
+                    let committed = matches!(result, Ok(LeasesOutcome::Committed));
+                    warmed = committed && self.renderer.warm_after_offer();
+                    if !committed || (!warmed && self.renderer.bsg1().is_none()) {
                         self.renderer.retire().await;
                     }
-                    // Even a committed upload may have retired its renderer
-                    // under local pressure. Recheck readiness before credit.
-                    warmed = false;
                     let outcome = result?;
                     self.cache.maintain().await?;
                     if matches!(outcome, LeasesOutcome::MeshCompleted) {
@@ -1473,11 +1478,7 @@ impl<R: Renderer> Worker<R> {
             else {
                 match msg {
                     Message::Release { offer } if offer == work.scope.offer => {
-                        return Ok(if had_lease {
-                            LeasesOutcome::Committed
-                        } else {
-                            LeasesOutcome::Released
-                        });
+                        return Ok(LeasesOutcome::clean_release(had_lease));
                     }
                     Message::Cancel { run, attempt } if run == work.scope.run => {
                         self.outbox.clear_run(run);
@@ -1546,13 +1547,7 @@ impl<R: Renderer> Worker<R> {
                             }
                             let rem: Vec<(Id, Unit)> =
                                 units[idx + 1..].iter().map(|&u| (attempt, u)).collect();
-                            match self.heal_offline(link, work, &rem).await? {
-                                HealOutcome::DirectRestored => return Ok(LeasesOutcome::Released),
-                                HealOutcome::MeshCompleted => {
-                                    self.swarm.clear_mesh_grant(Some(work.scope.run));
-                                    return Ok(LeasesOutcome::MeshCompleted);
-                                }
-                            }
+                            return self.finish_heal(link, work, &rem).await;
                         }
                     }
                     ComputeOutcome::RenderedOffline(png) => {
@@ -1560,13 +1555,7 @@ impl<R: Renderer> Worker<R> {
                         self.enqueue_outbox(work, attempt, unit, &png, ms)?;
                         let rem: Vec<(Id, Unit)> =
                             units[idx + 1..].iter().map(|&u| (attempt, u)).collect();
-                        match self.heal_offline(link, work, &rem).await? {
-                            HealOutcome::DirectRestored => return Ok(LeasesOutcome::Released),
-                            HealOutcome::MeshCompleted => {
-                                self.swarm.clear_mesh_grant(Some(work.scope.run));
-                                return Ok(LeasesOutcome::MeshCompleted);
-                            }
-                        }
+                        return self.finish_heal(link, work, &rem).await;
                     }
                     ComputeOutcome::YieldedOrFailed => {
                         self.renderer.retire().await;
@@ -1596,7 +1585,7 @@ impl<R: Renderer> Worker<R> {
         let mut prefetched: Option<PrefetchedLease> = None;
         let mut pending_upload: Option<PendingUpload> = None;
         let mut ready_to_submit: Option<RenderedFrame> = None;
-        let mut last_attempt: Option<Id> = None;
+        let mut had_lease = false;
 
         let (work_run, work_offer) = (work.scope.run, work.scope.offer);
         let validate_lease = move |run: Id, offer: Id, units: &[Unit]| -> Result<()> {
@@ -1703,7 +1692,7 @@ impl<R: Renderer> Worker<R> {
                         upload.check_stream_errors()?;
                         idle_deadline = None;
                     } else if idle_deadline.is_none() {
-                        let wait = if last_attempt.is_some() {
+                        let wait = if had_lease {
                             Duration::from_secs(30)
                         } else {
                             Duration::from_secs(600)
@@ -1822,7 +1811,7 @@ impl<R: Renderer> Worker<R> {
                                 pending_upload.is_none() && ready_to_submit.is_none(),
                                 "released with uncommitted upload"
                             );
-                            return Ok(LeasesOutcome::Released);
+                            return Ok(LeasesOutcome::clean_release(had_lease));
                         }
                         Ok((_, Message::Cancel { run, attempt: ca })) if run == work_run => {
                             drop(pending_upload.take());
@@ -1844,7 +1833,6 @@ impl<R: Renderer> Worker<R> {
                                 return Err(err);
                             }
                             if pending_upload.is_some() || ready_to_submit.is_some() {
-                                let _ = last_attempt;
                                 save_pending_to_outbox!();
                                 let rem = collect_remaining(None, prefetched.take());
                                 return self.finish_heal(link, work, &rem).await;
@@ -1857,7 +1845,7 @@ impl<R: Renderer> Worker<R> {
             if units.is_empty() {
                 continue;
             }
-            last_attempt = Some(attempt);
+            had_lease = true;
 
             // Preserve strict wire ordering: if backpressure left the previous
             // lease's final frame in `ready_to_submit`, drain `pending_upload`
@@ -2323,7 +2311,12 @@ impl<R: Renderer> Worker<R> {
         rem: &[(Id, Unit)],
     ) -> Result<LeasesOutcome> {
         match self.heal_offline(link, work, rem).await? {
-            HealOutcome::DirectRestored => Ok(LeasesOutcome::Released),
+            HealOutcome::DirectRestored { complete } => {
+                // The healed connection bypassed pull's initial handshake.
+                // Fence abandoned work before any potentially slow re-probe.
+                link.send(Message::Warming).await?;
+                Ok(LeasesOutcome::clean_release(complete))
+            }
             HealOutcome::MeshCompleted => {
                 self.swarm.clear_mesh_grant(Some(work.scope.run));
                 Ok(LeasesOutcome::MeshCompleted)
@@ -2920,8 +2913,10 @@ impl<R: Renderer> Worker<R> {
             if let Ok(new_session) = self.connect_with_timeout(None, dial_wait).await {
                 *link = new_session.0;
                 self.flush_outbox_direct(link).await?;
+                let mut complete = true;
                 for &(attempt, unit) in &remaining[next_unit_idx..] {
                     if self.renderer.busy() {
+                        complete = false;
                         break;
                     }
                     let start = Instant::now();
@@ -2933,7 +2928,7 @@ impl<R: Renderer> Worker<R> {
                     self.flush_outbox_direct(link).await?;
                 }
                 self.status.lock().unwrap().leased.clear();
-                return Ok(HealOutcome::DirectRestored);
+                return Ok(HealOutcome::DirectRestored { complete });
             }
 
             // 2. Direct/relay failed: try authenticated 1-hop mesh relay through
@@ -3105,7 +3100,7 @@ impl<R: Renderer> Worker<R> {
                     let _ = ch.send_msg(&crate::mesh::MeshMsg::UpgradeDirect).await;
                     *link = new_session.0;
                     self.flush_outbox_direct(link).await?;
-                    return Ok(HealOutcome::DirectRestored);
+                    return Ok(HealOutcome::DirectRestored { complete: true });
                 }
             }
             ch.send_msg(&crate::mesh::MeshMsg::RequestWork {
@@ -3890,7 +3885,7 @@ enum ComputeOutcome {
 }
 
 enum HealOutcome {
-    DirectRestored,
+    DirectRestored { complete: bool },
     MeshCompleted,
 }
 
@@ -3898,6 +3893,14 @@ enum LeasesOutcome {
     Committed,
     Released,
     MeshCompleted,
+}
+
+impl LeasesOutcome {
+    /// Only after all credited uploads have committed and Home has
+    /// explicitly released the offer, on either transport.
+    fn clean_release(had_lease: bool) -> Self {
+        if had_lease { Self::Committed } else { Self::Released }
+    }
 }
 
 enum MeshRenderResult {
