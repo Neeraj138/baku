@@ -1,0 +1,1291 @@
+//! Writable RNA properties map to explicit SDNA fields. Never expose raw
+//! pointers, length fields, internal flags or cache state as numeric setters.
+use super::{Handle, Key, Kind, NativeEngine, Result, ShimError, unique_name};
+use ba_blend::{Blend, Value as Record};
+use serde_json::{Value, json};
+
+const MAX_CHILD_NAME: usize = 63;
+
+fn escape_rna_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn join_rna_path(prefix: &str, path: &str) -> String {
+    if path.starts_with('[') {
+        format!("{prefix}{path}")
+    } else {
+        format!("{prefix}.{path}")
+    }
+}
+
+fn curve_rna_path(curve: Record<'_>) -> String {
+    if let Some(bytes) = curve.data("rna_path") {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        return String::from_utf8_lossy(&bytes[..end]).into_owned();
+    }
+    curve.string("rna_path").to_owned()
+}
+
+fn unique_child_name(base: &str, existing: &[String]) -> String {
+    if !existing.iter().any(|name| name == base) {
+        return base.to_owned();
+    }
+    let mut index = 1usize;
+    loop {
+        let suffix = format!(".{index:03}");
+        let mut end = base.len().min(MAX_CHILD_NAME.saturating_sub(suffix.len()));
+        while end > 0 && !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        let candidate = format!("{}{suffix}", &base[..end]);
+        if !existing.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn unique_name_for_code(file: &Blend<'_>, code: &str, name: &str) -> Result<String> {
+    if name.is_empty() || name.contains('\0') || code.is_empty() {
+        return Err(ShimError::value("expected a named ID"));
+    }
+    let used: std::collections::HashSet<_> = file.ids(code).map(|v| v.id_name()).collect();
+    let max = file
+        .dna()
+        .find("ID")
+        .and_then(|i| file.dna().field(i, "name"))
+        .map_or(63, |f| f.size.saturating_sub(3));
+    if name.len() > max {
+        return Err(ShimError::range("datablock name too long"));
+    }
+    if !used.contains(name) {
+        return Ok(name.into());
+    }
+    let stem = name
+        .rsplit_once('.')
+        .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(name, |(s, _)| s);
+    for i in 1..=used.len() + 1 {
+        let suffix = format!(".{i:03}");
+        let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
+        let candidate = format!("{}{suffix}", &stem[..end]);
+        if !used.contains(candidate.as_str()) {
+            return Ok(candidate);
+        }
+    }
+    Err(ShimError::range("no free datablock name"))
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Number(&'static str, f64, f64),
+    Int(&'static str, i64, i64),
+    Vector(&'static str, usize),
+    NodeLocation,
+    Color(&'static [&'static str]),
+    Bit(&'static str, i64),
+    Text(&'static str),
+    Enum(&'static str, &'static [(&'static str, i64)]),
+}
+fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
+    use Field::*;
+    const MAX: f64 = f32::MAX as f64;
+    const RGB: &[&str] = &["r", "g", "b"];
+    let flag = if record.field("visibility_flag").is_some() {
+        "visibility_flag"
+    } else {
+        "restrictflag"
+    };
+    Some(match (record.ty(), name) {
+        ("Scene", "frame_current") => Int("r.cfra", -1048574, 1048574),
+        ("Scene", "frame_start") => Int("r.sfra", 0, 1048574),
+        ("Scene", "frame_end") => Int("r.efra", 0, 1048574),
+        ("Scene", "frame_step") => Int("r.frame_step", 1, 1048574),
+        ("Scene", "frame_subframe") => Number("r.subframe", 0., 1.),
+        ("Scene", "render.resolution_x") => Int("r.xsch", 4, 65536),
+        ("Scene", "render.resolution_y") => Int("r.ysch", 4, 65536),
+        ("Scene", "render.resolution_percentage") => Int("r.size", 1, 32767),
+        ("Scene", "render.fps") => Int("r.frs_sec", 1, 32767),
+        ("Scene", "render.fps_base") => Number("r.frs_sec_base", 1e-5, 1e6),
+        ("Scene", "render.pixel_aspect_x") => Number("r.xasp", 1., 200.),
+        ("Scene", "render.pixel_aspect_y") => Number("r.yasp", 1., 200.),
+        ("Scene", "render.engine") => Text("r.engine"),
+        ("Scene", "render.filepath") => Text("r.pic"),
+        ("Scene", "eevee.taa_render_samples") => Int("eevee.taa_render_samples", 1, 16777216),
+        ("Scene", "view_settings.exposure") => Number("view_settings.exposure", -32., 32.),
+        ("Scene", "view_settings.gamma") => Number("view_settings.gamma", 0., 5.),
+        ("Scene", "view_settings.view_transform") => Text("view_settings.view_transform"),
+        ("Object", "location") => Vector("loc", 3),
+        ("Object", "scale") => Vector(
+            if record.field("scale").is_some() {
+                "scale"
+            } else {
+                "size"
+            },
+            3,
+        ),
+        ("Object", "rotation_euler") => Vector("rot", 3),
+        ("Object", "rotation_quaternion") => Vector("quat", 4),
+        ("Object", "delta_location") => Vector("dloc", 3),
+        ("Object", "delta_rotation_euler") => Vector("drot", 3),
+        ("Object", "delta_scale") => Vector("dscale", 3),
+        ("Object", "rotation_mode") => Enum(
+            "rotmode",
+            &[
+                ("AXIS_ANGLE", -1),
+                ("QUATERNION", 0),
+                ("XYZ", 1),
+                ("XZY", 2),
+                ("YXZ", 3),
+                ("YZX", 4),
+                ("ZXY", 5),
+                ("ZYX", 6),
+            ],
+        ),
+        ("Object", "matrix_parent_inverse") => Vector("parentinv", 16),
+        ("Object", "color") => Vector("col", 4),
+        ("Object", "hide_viewport") => Bit(flag, 1),
+        ("Object", "hide_select") => Bit(flag, 2),
+        ("Object", "hide_render") => Bit(flag, 4),
+        ("Object", "empty_display_size") => Number("empty_drawsize", 0.0001, 1000.),
+        ("Camera", "lens") => Number("lens", 1., MAX),
+        ("Camera", "clip_start") => Number("clipsta", 1e-6, MAX),
+        ("Camera", "clip_end") => Number("clipend", 1e-6, MAX),
+        ("Camera", "ortho_scale") => Number("ortho_scale", 1e-6, MAX),
+        ("Camera", "sensor_width") => Number("sensor_x", 1., MAX),
+        ("Camera", "sensor_height") => Number("sensor_y", 1., MAX),
+        ("Camera", "shift_x") => Number("shiftx", -MAX, MAX),
+        ("Camera", "shift_y") => Number("shifty", -MAX, MAX),
+        ("Camera", "type") => Enum("type", &[("PERSP", 0), ("ORTHO", 1), ("PANO", 2)]),
+        ("Camera", "sensor_fit") => Enum(
+            "sensor_fit",
+            &[("AUTO", 0), ("HORIZONTAL", 1), ("VERTICAL", 2)],
+        ),
+        ("Lamp", "type") => Enum(
+            "type",
+            &[("POINT", 0), ("SUN", 1), ("SPOT", 2), ("AREA", 4)],
+        ),
+        ("Lamp", "energy") => Number(
+            if record.field("energy_new").is_some() {
+                "energy_new"
+            } else {
+                "energy"
+            },
+            -MAX,
+            MAX,
+        ),
+        ("Lamp", "color") => Color(RGB),
+        ("Lamp", "size") => Number("area_size", 0., MAX),
+        ("Lamp", "size_y") => Number("area_sizey", 0., MAX),
+        ("Lamp", "angle") => Number("sun_angle", 0., std::f64::consts::PI),
+        ("Lamp", "shadow_soft_size") => Number("radius", 0., MAX),
+        ("Lamp", "spot_blend") => Number("spotblend", 0., 1.),
+        ("Lamp", "spot_size") => Number("spotsize", 0., std::f64::consts::PI),
+        ("World", "color") => Color(&["horr", "horg", "horb"]),
+        ("Material", "diffuse_color") => Color(&["r", "g", "b", "a"]),
+        ("Material", "roughness") => Number("roughness", 0., 1.),
+        ("Material", "metallic") => Number("metallic", 0., 1.),
+        ("Material", "alpha") => Number("alpha", 0., 1.),
+        ("Collection", "hide_viewport") => Bit("flag", 1),
+        ("Collection", "hide_render") => Bit("flag", 8),
+        ("Collection", "instance_offset") => Vector(
+            if record.field("instance_offset").is_some() {
+                "instance_offset"
+            } else {
+                "dupli_ofs"
+            },
+            3,
+        ),
+        ("Text", "use_module") => Bit("flags", 16),
+        ("Image", "colorspace_settings.name") => Text("colorspace_settings.name"),
+        ("bNode", "label") => Text("label"),
+        ("bNode", "location") => NodeLocation,
+        ("bNode", "width") => Number("width", 0., MAX),
+        ("bNode", "mute") => Bit("flag", 1 << 9),
+        ("bConstraint", "influence") => Number("enforce", 0., 1.),
+        ("bConstraint", "mute") => Bit("flag", 1 << 10),
+        ("FCurve", "mute") => Bit("flag", 1 << 4),
+        ("FCurve", "array_index") => Int("array_index", 0, i32::MAX as i64),
+        ("Bone", "head") => Vector("head", 3),
+        ("Bone", "tail") => Vector("tail", 3),
+        ("Bone", "roll") => Number("roll", -MAX, MAX),
+        (ty, "show_render") if ty.ends_with("ModifierData") => Bit(
+            if ty == "ModifierData" {
+                "mode"
+            } else {
+                "modifier.mode"
+            },
+            2,
+        ),
+        (ty, "show_viewport") if ty.ends_with("ModifierData") => Bit(
+            if ty == "ModifierData" {
+                "mode"
+            } else {
+                "modifier.mode"
+            },
+            1,
+        ),
+        ("SubsurfModifierData", "levels") => Int("levels", 0, 11),
+        ("SubsurfModifierData", "render_levels") => Int("renderLevels", 0, 11),
+        ("SolidifyModifierData", "thickness") => Number("offset", -MAX, MAX),
+        ("ArrayModifierData", "count") => Int("count", 1, 100000),
+        _ => return None,
+    })
+}
+fn number(v: &Value) -> Result<f64> {
+    v.as_f64()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| ShimError::value("expected a finite number"))
+}
+fn vector(value: &Value, n: usize) -> Result<Vec<f32>> {
+    let values = value
+        .as_array()
+        .filter(|v| v.len() == n)
+        .ok_or_else(|| ShimError::value(format!("expected {n} components")))?;
+    values
+        .iter()
+        .map(|v| {
+            let f = number(v)? as f32;
+            if !f.is_finite() {
+                return Err(ShimError::range("component outside f32 range"));
+            }
+            Ok(f)
+        })
+        .collect()
+}
+fn socket_default(v: Record<'_>) -> Result<Value> {
+    let data = v
+        .follow("default_value")
+        .ok_or_else(|| ShimError::missing("socket default value"))?;
+    Ok(match data.ty() {
+        "bNodeSocketValueFloat" => json!(data.float("value")),
+        "bNodeSocketValueInt" => json!(data.int("value")),
+        "bNodeSocketValueBoolean" => json!(data.int("value") != 0),
+        "bNodeSocketValueVector" => json!(data.floats::<3>("value")),
+        "bNodeSocketValueRGBA" => json!(data.floats::<4>("value")),
+        "bNodeSocketValueString" => json!(data.string("value")),
+        _ => return Err(ShimError::unsupported("unsupported socket value")),
+    })
+}
+fn node_location(v: Record<'_>) -> Result<Vec<f32>> {
+    if v.field("location").is_some() {
+        return Ok(v.floats::<2>("location").to_vec());
+    }
+    if v.field("locx").is_some() && v.field("locy").is_some() {
+        return Ok(vec![v.float("locx"), v.float("locy")]);
+    }
+    Err(ShimError::missing("bNode.location"))
+}
+fn name_path(v: Record<'_>) -> &'static str {
+    if v.field("id.name").is_some() {
+        "id.name"
+    } else if v.field("modifier.name").is_some() {
+        "modifier.name"
+    } else {
+        "name"
+    }
+}
+impl NativeEngine {
+    fn driven_adt_and_path(&self, h: Handle, path: &str) -> Result<Option<(Record<'_>, String)>> {
+        let h = self.driver_base(h, path);
+        let value = self.value(h)?;
+        let ty = value.ty();
+        if matches!(ty, "bNode" | "bNodeSocket") {
+            let Some(owner) = self.document().get(h.key.owner) else {
+                return Ok(None);
+            };
+            let tree = if owner.ty() == "bNodeTree" {
+                Some(owner)
+            } else {
+                owner
+                    .follow("nodetree")
+                    .filter(|tree| tree.ty() == "bNodeTree")
+            };
+            let Some(tree) = tree else {
+                return Ok(None);
+            };
+            let prefix = if ty == "bNode" {
+                tree.list("nodes")
+                    .find(|node| node.old() == h.old())
+                    .map(|node| {
+                        let name = if node.string("name").is_empty() {
+                            node.string("label")
+                        } else {
+                            node.string("name")
+                        };
+                        format!("nodes[\"{}\"]", escape_rna_name(name))
+                    })
+            } else {
+                let mut found = None;
+                for node in tree.list("nodes") {
+                    for list in ["inputs", "outputs"] {
+                        if let Some(socket) = node.list(list).find(|socket| socket.old() == h.old())
+                        {
+                            let node_name = if node.string("name").is_empty() {
+                                node.string("label")
+                            } else {
+                                node.string("name")
+                            };
+                            let identifier = socket.string("identifier");
+                            let socket_name = if identifier.is_empty() {
+                                socket.string("name")
+                            } else {
+                                identifier
+                            };
+                            found = Some(format!(
+                                "nodes[\"{}\"].{list}[\"{}\"]",
+                                escape_rna_name(node_name),
+                                escape_rna_name(socket_name)
+                            ));
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found
+            };
+            let Some(prefix) = prefix else {
+                return Ok(None);
+            };
+            let Some(adt) = tree.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                return Ok(None);
+            };
+            return Ok(Some((adt, join_rna_path(&prefix, path))));
+        }
+        if ty == "bNodeTree" {
+            let Some(adt) = value.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                return Ok(None);
+            };
+            return Ok(Some((adt, path.to_owned())));
+        }
+        if ty == "bPoseChannel" {
+            let owner_old = if self
+                .document()
+                .get(h.key.owner)
+                .is_some_and(|owner| owner.ty() == "Object")
+            {
+                h.key.owner
+            } else {
+                self.document()
+                    .ids("OB")
+                    .find(|object| {
+                        object
+                            .follow("pose")
+                            .is_some_and(|pose| pose.list("chanbase").any(|p| p.old() == h.old()))
+                    })
+                    .ok_or_else(|| ShimError::removed("missing owning ID"))?
+                    .old()
+            };
+            let owner = self
+                .document()
+                .get(owner_old)
+                .ok_or_else(|| ShimError::removed("missing owning ID"))?;
+            let Some(adt) = owner.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                return Ok(None);
+            };
+            let prefix = format!("pose.bones[\"{}\"]", escape_rna_name(value.string("name")));
+            return Ok(Some((adt, join_rna_path(&prefix, path))));
+        }
+        let owner_handle = self.handle(Key::id(h.key.owner))?;
+        let owner = self.value(owner_handle)?;
+        let prefix = if h.key.old == h.key.owner {
+            String::new()
+        } else if ty.ends_with("ModifierData") {
+            let Some(item) = owner.list("modifiers").find(|item| item.old() == h.old()) else {
+                return Ok(None);
+            };
+            format!(
+                "modifiers[\"{}\"]",
+                escape_rna_name(item.string("modifier.name"))
+            )
+        } else if ty == "bConstraint" {
+            let mut found = None;
+            if let Some(item) = owner.list("constraints").find(|item| item.old() == h.old()) {
+                found = Some(format!(
+                    "constraints[\"{}\"]",
+                    escape_rna_name(item.string("name"))
+                ));
+            } else if owner.ty() == "Object"
+                && let Some(pose) = owner.follow("pose").filter(|pose| pose.ty() == "bPose")
+            {
+                for channel in pose.list("chanbase") {
+                    if let Some(item) = channel
+                        .list("constraints")
+                        .find(|item| item.old() == h.old())
+                    {
+                        found = Some(format!(
+                            "pose.bones[\"{}\"].constraints[\"{}\"]",
+                            escape_rna_name(channel.string("name")),
+                            escape_rna_name(item.string("name"))
+                        ));
+                        break;
+                    }
+                }
+            }
+            let Some(prefix) = found else {
+                return Ok(None);
+            };
+            prefix
+        } else {
+            String::new()
+        };
+        let Some(adt) = owner.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+            return Ok(None);
+        };
+        let full = if prefix.is_empty() {
+            path.to_owned()
+        } else {
+            join_rna_path(&prefix, path)
+        };
+        Ok(Some((adt, full)))
+    }
+
+    fn child_sibling_names(&self, h: Handle, v: Record<'_>) -> Result<Option<Vec<String>>> {
+        let ty = v.ty();
+        let owner_handle = self.handle(Key::id(h.key.owner))?;
+        match ty {
+            "bNode" | "bNodeSocket" => {
+                let owner = self.value(owner_handle)?;
+                let tree = if owner.ty() == "bNodeTree" {
+                    Some(owner)
+                } else {
+                    owner
+                        .follow("nodetree")
+                        .filter(|tree| tree.ty() == "bNodeTree")
+                };
+                let Some(tree) = tree else {
+                    return Ok(None);
+                };
+                if ty == "bNode" {
+                    let names = tree
+                        .list("nodes")
+                        .filter(|node| node.old() != h.old())
+                        .map(|node| node.string("name").to_owned())
+                        .collect();
+                    return Ok(Some(names));
+                }
+                for node in tree.list("nodes") {
+                    if !node
+                        .list("inputs")
+                        .chain(node.list("outputs"))
+                        .any(|socket| socket.old() == h.old())
+                    {
+                        continue;
+                    }
+                    let names = node
+                        .list("inputs")
+                        .chain(node.list("outputs"))
+                        .filter(|socket| socket.old() != h.old())
+                        .map(|socket| socket.string("name").to_owned())
+                        .collect();
+                    return Ok(Some(names));
+                }
+                Ok(None)
+            }
+            "Bone" => {
+                let mut names = Vec::new();
+                for bone in self.collection_items(owner_handle, "bones")? {
+                    if bone.key != h.key {
+                        names.push(self.value(bone)?.string("name").to_owned());
+                    }
+                }
+                Ok(Some(names))
+            }
+            _ if ty.ends_with("ModifierData") => {
+                let owner = self.value(owner_handle)?;
+                let names = owner
+                    .list("modifiers")
+                    .filter(|item| item.old() != h.old())
+                    .map(|item| item.string("modifier.name").to_owned())
+                    .collect();
+                Ok(Some(names))
+            }
+            "bConstraint" => {
+                let owner = self.value(owner_handle)?;
+                let constraints: Vec<_> = owner.list("constraints").collect();
+                if constraints.iter().any(|item| item.old() == h.old()) {
+                    return Ok(Some(
+                        constraints
+                            .iter()
+                            .filter(|item| item.old() != h.old())
+                            .map(|item| item.string("name").to_owned())
+                            .collect(),
+                    ));
+                }
+                if owner.ty() == "Object"
+                    && let Some(pose) = owner.follow("pose").filter(|pose| pose.ty() == "bPose")
+                {
+                    for channel in pose.list("chanbase") {
+                        let constraints: Vec<_> = channel.list("constraints").collect();
+                        if constraints.iter().any(|item| item.old() == h.old()) {
+                            return Ok(Some(
+                                constraints
+                                    .iter()
+                                    .filter(|item| item.old() != h.old())
+                                    .map(|item| item.string("name").to_owned())
+                                    .collect(),
+                            ));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn check_driven(&self, h: Handle, path: &str) -> Result<()> {
+        self.check_driven_indexed(h, path, None)
+    }
+
+    pub(super) fn check_driven_indexed(
+        &self,
+        h: Handle,
+        path: &str,
+        index: Option<i32>,
+    ) -> Result<()> {
+        self.value(h)?;
+        let Some((adt, full_path)) = self.driven_adt_and_path(h, path)? else {
+            return Ok(());
+        };
+        for curve in adt.list("drivers") {
+            if curve.int("flag") & ((1 << 4) | (1 << 10)) != 0 {
+                continue;
+            }
+            let stored = curve_rna_path(curve);
+            if stored != full_path && !self.driver_names(h, path, &stored) {
+                continue;
+            }
+            if let Some(index) = index
+                && curve.int("array_index") as i32 != index
+            {
+                continue;
+            }
+            return Err(ShimError::driven(format!(
+                "{path} is controlled by a driver"
+            )));
+        }
+        Ok(())
+    }
+    pub fn get_json(&self, h: Handle, path: &str) -> Result<Value> {
+        use Field::*;
+        let v = self.value(h)?;
+        let kind = Kind::from_type(v.ty());
+        match (kind, path) {
+            (Kind::Socket, "default_value") => return socket_default(v),
+            (Kind::Socket, "is_linked") => return Ok(json!(v.int("flag") & 4 != 0)),
+            (_, "name") if v.field("id.name").is_some() => return Ok(json!(v.id_name())),
+            (_, "name") => return Ok(json!(v.string(name_path(v)))),
+            (_, "users") => return Ok(json!(v.int("id.us"))),
+            (_, "use_fake_user") => return Ok(json!(v.int("id.flag") & 512 != 0)),
+            (Kind::Object, "type") => {
+                return Ok(json!(
+                    ba_blend::scene::ObjectType::from_raw(v.int("type") as i16).as_str()
+                ));
+            }
+            (Kind::Object, "matrix_world") => {
+                if let Some(id) = self.doc.evaluated().object_id(v.id_name())
+                    && let Some(ob) = self.snapshot().entity(id)
+                {
+                    let a = ob.transform;
+                    return Ok(json!([
+                        a[0], a[4], a[8], 0., a[1], a[5], a[9], 0., a[2], a[6], a[10], 0., a[3],
+                        a[7], a[11], 1.
+                    ]));
+                }
+                return Ok(json!(
+                    self.document()
+                        .object_world(h.old())
+                        .ok_or_else(|| ShimError::missing("object world"))?
+                        .as_flattened()
+                ));
+            }
+            (Kind::Image, "filepath") => return Ok(json!(self.image_filepath(h)?)),
+            (Kind::Text, "filepath") => return Ok(json!(self.text_filepath(h)?)),
+            (Kind::Material | Kind::World, "use_nodes") => {
+                let use_nodes = v.field("use_nodes").is_none() || v.int("use_nodes") != 0;
+                return Ok(json!(use_nodes && v.ptr("nodetree") != 0));
+            }
+            _ => {}
+        }
+        if path.starts_with("[\"") && path.ends_with("\"]") {
+            return self.idprop_get(h, &serde_json::from_str::<[String; 1]>(path)?[0]);
+        }
+        let field =
+            mapping(v, path).ok_or_else(|| ShimError::missing(format!("{}.{}", v.ty(), path)))?;
+        Ok(match field {
+            Number(k, ..) => json!(v.float(k)),
+            Int(k, ..) => json!(v.int(k)),
+            Bit(k, mask) => json!(v.int(k) & mask != 0),
+            Text(k) => json!(v.string(k)),
+            Vector(k, n) => json!(
+                (0..n)
+                    .map(|i| v
+                        .field(k)
+                        .and_then(|f| f.at(i))
+                        .map(|f| f.float(""))
+                        .ok_or_else(|| ShimError::missing(k)))
+                    .collect::<Result<Vec<_>>>()?
+            ),
+            NodeLocation => json!(node_location(v)?),
+            Color(keys) => json!(keys.iter().map(|k| v.float(k)).collect::<Vec<_>>()),
+            Enum(k, items) => json!(
+                items
+                    .iter()
+                    .find(|(_, id)| *id == v.int(k))
+                    .ok_or_else(|| ShimError::value("invalid enum"))?
+                    .0
+            ),
+        })
+    }
+    pub fn set_json(&mut self, h: Handle, path: &str, value: Value) -> Result<()> {
+        self.set_json_indexed(h, path, value, None)
+    }
+
+    pub(super) fn set_json_indexed(
+        &mut self,
+        h: Handle,
+        path: &str,
+        value: Value,
+        index: Option<i32>,
+    ) -> Result<()> {
+        use Field::*;
+        self.writable(h)?;
+        self.check_driven_indexed(h, path, index)?;
+        let v = self.value(h)?;
+        let kind = Kind::from_type(v.ty());
+        let has_use_nodes = v.field("use_nodes").is_some();
+        let key = h.key;
+        let string = || {
+            value
+                .as_str()
+                .ok_or_else(|| ShimError::value("expected string"))
+        };
+        let boolean = || {
+            value
+                .as_bool()
+                .ok_or_else(|| ShimError::value("expected boolean"))
+        };
+        if path.starts_with("[\"") && path.ends_with("\"]") {
+            return self.idprop_set(h, &serde_json::from_str::<[String; 1]>(path)?[0], value);
+        }
+        match (kind, path) {
+            (Kind::Bone, "head" | "tail" | "roll") => return Err(ShimError::read_only(path)),
+            (Kind::Socket, "default_value") => {
+                let data = v
+                    .follow("default_value")
+                    .ok_or_else(|| ShimError::missing("socket default value"))?;
+                return match data.ty() {
+                    "bNodeSocketValueFloat" => {
+                        self.set_socket_float_indexed(h, number(&value)? as f32, index)
+                    }
+                    "bNodeSocketValueInt" => self.set_socket_int_indexed(
+                        h,
+                        value
+                            .as_i64()
+                            .and_then(|i| i32::try_from(i).ok())
+                            .ok_or_else(|| ShimError::range("invalid integer"))?,
+                        index,
+                    ),
+                    "bNodeSocketValueBoolean" => self.set_socket_bool_indexed(h, boolean()?, index),
+                    "bNodeSocketValueVector" => self.set_socket_vector_indexed(
+                        h,
+                        vector(&value, 3)?.try_into().unwrap(),
+                        index,
+                    ),
+                    "bNodeSocketValueRGBA" => self.set_socket_color_indexed(
+                        h,
+                        vector(&value, 4)?.try_into().unwrap(),
+                        index,
+                    ),
+                    "bNodeSocketValueString" => self.set_socket_string_indexed(h, string()?, index),
+                    _ => Err(ShimError::unsupported("unsupported socket value")),
+                };
+            }
+            (_, "name") => {
+                let name = string()?;
+                if name.is_empty() {
+                    return Err(ShimError::value("empty name"));
+                }
+                let k = name_path(v);
+                let new = if k == "id.name" {
+                    if name == v.id_name() {
+                        return Ok(());
+                    }
+                    let code = if kind.code().is_empty() {
+                        v.string("id.name")
+                            .get(..2)
+                            .filter(|code| code.len() == 2)
+                            .map(str::to_owned)
+                            .ok_or_else(|| ShimError::value("expected a named ID"))?
+                    } else {
+                        kind.code().to_owned()
+                    };
+                    let unique = if kind.code().is_empty() {
+                        unique_name_for_code(self.document(), &code, name)?
+                    } else {
+                        unique_name(self.document(), kind, name)?
+                    };
+                    format!("{code}{unique}")
+                } else if v.field(k).is_some()
+                    && v.ptr(k) == 0
+                    && matches!(
+                        kind,
+                        Kind::Node | Kind::Bone | Kind::Modifier | Kind::Constraint | Kind::Socket
+                    )
+                {
+                    let mut unique = name.to_owned();
+                    if let Some(existing) = self.child_sibling_names(h, v)? {
+                        unique = unique_child_name(&unique, &existing);
+                    }
+                    unique
+                } else {
+                    return Err(ShimError::read_only(path));
+                };
+                return self.edit(|e| e.string(key, k, &new));
+            }
+            (Kind::Image, "filepath") => return self.set_image_filepath(h, string()?),
+            (Kind::Text, "filepath") => return self.set_text_filepath(h, string()?),
+            (Kind::Material | Kind::World, "use_nodes") => {
+                let enabled = boolean()?;
+                if enabled && kind == Kind::Material {
+                    return self.enable_nodes(h);
+                }
+                if enabled && kind == Kind::World {
+                    self.ensure_node_tree(h, "Shader Nodetree")?;
+                }
+                if has_use_nodes {
+                    let flag = if enabled { 1 } else { 0 };
+                    self.edit(move |e| e.int(key, "use_nodes", flag))?;
+                }
+                return Ok(());
+            }
+            (Kind::Scene, "frame_current") if h == self.active_scene()? => {
+                return self.frame_set(
+                    value
+                        .as_i64()
+                        .and_then(|f| i32::try_from(f).ok())
+                        .ok_or_else(|| ShimError::value("invalid frame"))?,
+                );
+            }
+            _ => {}
+        }
+        let spec = if path == "use_fake_user" && v.field("id.flag").is_some() {
+            Bit("id.flag", 512)
+        } else {
+            mapping(v, path).ok_or_else(|| ShimError::read_only(path))?
+        };
+        self.edit(|e| match spec {
+            Number(k, min, max) => {
+                let n = number(&value)?;
+                if !(min..=max).contains(&n) {
+                    return Err(ShimError::range(path));
+                }
+                e.floats(key, k, &[n as f32])
+            }
+            Int(k, min, max) => {
+                let n = value
+                    .as_i64()
+                    .ok_or_else(|| ShimError::value("expected integer"))?;
+                if !(min..=max).contains(&n) {
+                    return Err(ShimError::range(path));
+                }
+                e.int(key, k, n)
+            }
+            Vector(k, n) => e.floats(key, k, &vector(&value, n)?),
+            NodeLocation => {
+                let values = vector(&value, 2)?;
+                let (has_location, has_locx, has_locy) = {
+                    let record = e.value(key)?;
+                    (
+                        record.field("location").is_some(),
+                        record.field("locx").is_some(),
+                        record.field("locy").is_some(),
+                    )
+                };
+                if !has_location && !(has_locx && has_locy) {
+                    return Err(ShimError::missing("bNode.location"));
+                }
+                if has_location {
+                    e.floats(key, "location", &values)?;
+                }
+                if has_locx && has_locy {
+                    e.floats(key, "locx", &values[..1])?;
+                    e.floats(key, "locy", &values[1..2])?;
+                }
+                Ok(())
+            }
+            Color(keys) => {
+                for (&k, n) in keys.iter().zip(vector(&value, keys.len())?) {
+                    if n < 0. || (k == "a" && n > 1.) {
+                        return Err(ShimError::range(path));
+                    }
+                    e.floats(key, k, &[n])?;
+                }
+                Ok(())
+            }
+            Bit(k, mask) => {
+                let old = e.value(key)?.int(k);
+                e.int(key, k, if boolean()? { old | mask } else { old & !mask })
+            }
+            Text(k) => {
+                let text = string()?;
+                if k == "r.engine"
+                    && !matches!(text, "BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH")
+                {
+                    return Err(ShimError::value(path));
+                }
+                e.string(key, k, text)
+            }
+            Enum(k, items) => {
+                let s = string()?;
+                e.int(
+                    key,
+                    k,
+                    items
+                        .iter()
+                        .find(|(label, _)| *label == s)
+                        .ok_or_else(|| ShimError::value(path))?
+                        .1,
+                )
+            }
+        })?;
+        self.note_animated_write(h, path, -1);
+        Ok(())
+    }
+    pub fn set_f64(&mut self, h: Handle, key: &str, value: f64) -> Result<()> {
+        if !value.is_finite() {
+            return Err(ShimError::value("non-finite number"));
+        }
+        self.set_json(h, key, json!(value))
+    }
+    pub fn set_i32(&mut self, h: Handle, key: &str, value: i32) -> Result<()> {
+        self.set_json(h, key, json!(value))
+    }
+    pub fn set_bool(&mut self, h: Handle, key: &str, value: bool) -> Result<()> {
+        self.set_json(h, key, json!(value))
+    }
+    pub fn set_str(&mut self, h: Handle, key: &str, value: &str) -> Result<()> {
+        self.set_json(h, key, json!(value))
+    }
+    pub fn set_vec(&mut self, h: Handle, key: &str, value: &[f32]) -> Result<()> {
+        if !value.iter().all(|f| f.is_finite()) {
+            return Err(ShimError::value("non-finite vector"));
+        }
+        self.set_json(h, key, json!(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{RNA_DRIVEN, RNA_READ_ONLY, ResetSpec};
+
+    fn factory() -> Result<NativeEngine> {
+        NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )
+    }
+
+    fn set_curve_path(
+        engine: &mut NativeEngine,
+        owner: u64,
+        curve: Handle,
+        path: &str,
+        array_index: i32,
+    ) -> Result<()> {
+        let mut raw = path.as_bytes().to_vec();
+        raw.push(0);
+        let curve_old = curve.old();
+        engine.edit(move |e| {
+            let curve_key = Key::data(owner, curve_old);
+            let old_path = e.value(curve_key)?.ptr("rna_path");
+            let key = e.raw(owner, &raw)?;
+            e.ptr(curve_key, "rna_path", key.old)?;
+            e.int(curve_key, "array_index", i64::from(array_index))?;
+            if old_path != 0 && old_path != key.old {
+                let _ = e.delete(Key::data(owner, old_path));
+            }
+            Ok(())
+        })
+    }
+
+    fn attach_tree_driver(
+        engine: &mut NativeEngine,
+        material: Handle,
+        tree: Handle,
+        path: &str,
+    ) -> Result<()> {
+        let owner = material.old();
+        let mut raw = path.as_bytes().to_vec();
+        raw.push(0);
+        let tree_old = tree.old();
+        engine.edit(move |e| {
+            let tree_key = Key::data(owner, tree_old);
+            let adt = e.add(owner, "AnimData", 1)?;
+            e.ptr(tree_key, "adt", adt.old)?;
+            let curve = e.add(owner, "FCurve", 1)?;
+            let path_key = e.raw(owner, &raw)?;
+            e.ptr(curve, "rna_path", path_key.old)?;
+            e.int(curve, "array_index", 0)?;
+            e.int(curve, "flag", 0)?;
+            e.push(adt, "drivers", curve)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bone_rest_fields_reject_writes_as_read_only() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let arm = engine.create(Kind::Armature, "Rig")?;
+        let bone = engine.create_bone(arm, "Root", [0., 0., 0.], [0., 0., 1.], None)?;
+        let head = engine.get_json(bone, "head")?;
+        assert_eq!(
+            engine
+                .set_json(bone, "head", json!([1.0, 0.0, 0.0]))
+                .unwrap_err()
+                .kind,
+            RNA_READ_ONLY
+        );
+        assert_eq!(
+            engine
+                .set_json(bone, "tail", json!([0.0, 0.0, 2.0]))
+                .unwrap_err()
+                .kind,
+            RNA_READ_ONLY
+        );
+        assert_eq!(
+            engine.set_json(bone, "roll", json!(0.5)).unwrap_err().kind,
+            RNA_READ_ONLY
+        );
+        assert_eq!(
+            engine
+                .set_vec(bone, "head", &[1., 0., 0.])
+                .unwrap_err()
+                .kind,
+            RNA_READ_ONLY
+        );
+        assert_eq!(engine.get_json(bone, "head")?, head);
+        Ok(())
+    }
+
+    #[test]
+    fn check_driven_honours_array_index_for_element_writes() -> Result<()> {
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let curve = engine.driver_add(cube, "location", 0)?[0];
+        set_curve_path(&mut engine, cube.old(), curve, "location", 0)?;
+        engine.rna_set_f64("D.objects[\"Cube\"].location[1]", 3.0)?;
+        assert_eq!(engine.get_json(cube, "location")?, json!([0.0, 3.0, 0.0]));
+        assert_eq!(
+            engine
+                .rna_set_f64("D.objects[\"Cube\"].location[0]", 4.0)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        assert_eq!(
+            engine
+                .set_vec(cube, "location", &[1., 2., 3.])
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let curve = engine.driver_add(cube, "location", 1)?[0];
+        set_curve_path(&mut engine, cube.old(), curve, "location", 1)?;
+        assert_eq!(
+            engine
+                .rna_set_f64("D.objects[\"Cube\"].location[1]", 5.0)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        engine.rna_set_f64("D.objects[\"Cube\"].location[0]", 2.0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn check_driven_resolves_nested_records_and_pointer_paths() -> Result<()> {
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let _modifier = engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        let cube_curve = engine.driver_add(cube, "location", 0)?[0];
+        set_curve_path(
+            &mut engine,
+            cube.old(),
+            cube_curve,
+            "modifiers[\"Sub\"].levels",
+            0,
+        )?;
+        assert_eq!(
+            engine
+                .rna_set_i32("D.objects[\"Cube\"].modifiers[\"Sub\"].levels", 3)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        let a = engine.create(Kind::Object, "A")?;
+        let _b = engine.create(Kind::Object, "B")?;
+        let _constraint = engine.create_constraint(a, "COPY_LOCATION", "CL")?;
+        let a_curve = engine.driver_add(a, "location", 0)?[0];
+        set_curve_path(
+            &mut engine,
+            a.old(),
+            a_curve,
+            "constraints[\"CL\"].influence",
+            0,
+        )?;
+        assert_eq!(
+            engine
+                .rna_set_f64("D.objects[\"A\"].constraints[\"CL\"].influence", 0.5)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        let long = format!("[\"{}\"]", "q".repeat(1100));
+        set_curve_path(&mut engine, cube.old(), cube_curve, &long, 0)?;
+        assert_eq!(
+            engine.check_driven(cube, &long).unwrap_err().kind,
+            RNA_DRIVEN
+        );
+        let mat = engine.create(Kind::Material, "Mat")?;
+        engine.enable_nodes(mat)?;
+        let tree = engine.node_tree(mat)?.unwrap();
+        let bsdf = engine.find_node(tree, "Principled BSDF")?;
+        let rough = engine.find_socket(bsdf, "Roughness")?;
+        attach_tree_driver(
+            &mut engine,
+            mat,
+            tree,
+            "nodes[\"Principled BSDF\"].inputs[\"Roughness\"].default_value",
+        )?;
+        assert_eq!(
+            engine
+                .set_f64(rough, "default_value", 0.25)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        let mat = engine.create(Kind::Material, "Mat2")?;
+        engine.enable_nodes(mat)?;
+        let tree = engine.node_tree(mat)?.unwrap();
+        let node = engine.find_node(tree, "Principled BSDF")?;
+        attach_tree_driver(&mut engine, mat, tree, "nodes[\"Principled BSDF\"].label")?;
+        assert_eq!(
+            engine.set_str(node, "label", "Renamed").unwrap_err().kind,
+            RNA_DRIVEN
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn use_nodes_toggles_material_and_world() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let mat = engine.create(Kind::Material, "Mat")?;
+        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
+        engine.set_bool(mat, "use_nodes", true)?;
+        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(true));
+        assert_eq!(engine.value(mat)?.int("use_nodes"), 1);
+        engine.set_bool(mat, "use_nodes", false)?;
+        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
+        assert_eq!(engine.value(mat)?.int("use_nodes"), 0);
+        let world = engine.create(Kind::World, "W")?;
+        assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
+        engine.set_bool(world, "use_nodes", true)?;
+        assert_eq!(engine.get_json(world, "use_nodes")?, json!(true));
+        assert!(engine.node_tree(world)?.is_some());
+        engine.set_bool(world, "use_nodes", false)?;
+        assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn name_writes_deduplicate_siblings_and_rename_other_ids() -> Result<()> {
+        let mut engine = factory()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let first = engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        let second = engine.create_modifier(cube, "SUBSURF", "Sub")?;
+        assert_eq!(engine.value(first)?.string("modifier.name"), "Sub");
+        assert_eq!(engine.value(second)?.string("modifier.name"), "Sub.001");
+        engine.set_str(second, "name", "Sub")?;
+        assert_eq!(engine.value(second)?.string("modifier.name"), "Sub.001");
+
+        let a = engine.create(Kind::Object, "A")?;
+        let _c1 = engine.create_constraint(a, "COPY_LOCATION", "CL")?;
+        let c2 = engine.create_constraint(a, "COPY_LOCATION", "CL")?;
+        assert_eq!(engine.value(c2)?.string("name"), "CL.001");
+        engine.set_str(c2, "name", "CL")?;
+        assert_eq!(engine.value(c2)?.string("name"), "CL.001");
+
+        let mat = engine.create(Kind::Material, "Mat")?;
+        let tree = engine.create_node_tree(mat, "Tree")?;
+        let _n1 = engine.create_node(tree, "ShaderNodeBump", "N")?;
+        let n2 = engine.create_node(tree, "ShaderNodeBump", "N")?;
+        assert_eq!(engine.value(n2)?.string("name"), "N.001");
+        engine.set_str(n2, "name", "N")?;
+        assert_eq!(engine.value(n2)?.string("name"), "N.001");
+
+        let arm = engine.create(Kind::Armature, "Rig")?;
+        let b1 = engine.create_bone(arm, "B", [0., 0., 0.], [0., 0., 1.], None)?;
+        let b2 = engine.create_bone(arm, "B", [0., 0., 1.], [0., 0., 2.], Some(b1))?;
+        assert_eq!(engine.value(b2)?.string("name"), "B.001");
+        engine.set_str(b2, "name", "B")?;
+        assert_eq!(engine.value(b2)?.string("name"), "B.001");
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ba-blend/tests/surfaces.blend"
+        );
+        let bytes = std::fs::read(path)?;
+        let mut fixture = NativeEngine::from_bytes(&bytes)?;
+        let curve = fixture.resolve("D.curves[0]")?;
+        fixture.set_str(curve, "name", "RenamedCurve")?;
+        assert_eq!(fixture.value(curve)?.id_name(), "RenamedCurve");
+        assert!(fixture.value(curve)?.string("id.name").starts_with("CU"));
+        Ok(())
+    }
+
+    #[test]
+    fn socket_default_write_notes_animated_write() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let mat = engine.create(Kind::Material, "Mat")?;
+        let tree = engine.create_node_tree(mat, "MatTree")?;
+        let node = engine.create_node(tree, "ShaderNodeValue", "Value")?;
+        let socket = engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
+        engine.set_socket_float(socket, 0.5)?;
+        engine.keyframe_insert(socket, "default_value", 0, Some(1.0))?;
+        assert!(engine.animated_writes().is_empty());
+        engine.set_f64(socket, "default_value", 0.2)?;
+        let report = engine.animated_writes();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert_eq!(
+            report[0]["data_path"],
+            json!("nodes[\"Value\"].outputs[\"Value\"].default_value")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_driven_resolves_pose_channel_prefix() -> Result<()> {
+        let mut engine = NativeEngine::new()?;
+        let armature = engine.create(Kind::Armature, "Arm")?;
+        let _bone = engine.create_bone(armature, "B", [0., 0., 0.], [0., 0., 1.], None)?;
+        let rig = engine.create_object("Rig", Some(armature))?;
+        let rig_old = rig.old();
+        let channel_old = engine.edit(move |e| {
+            let pose = e.add(rig_old, "bPose", 1)?;
+            let channel = e.add(rig_old, "bPoseChannel", 1)?;
+            e.string(channel, "name", "B")?;
+            e.ptr(Key::id(rig_old), "pose", pose.old)?;
+            e.push(Key::data(rig_old, pose.old), "chanbase", channel)?;
+            Ok(channel.old)
+        })?;
+        let channel = engine.handle(Key::data(rig_old, channel_old))?;
+        let curve = engine.driver_add(rig, "location", 0)?[0];
+        set_curve_path(&mut engine, rig_old, curve, "pose.bones[\"B\"].location", 0)?;
+        assert_eq!(
+            engine.check_driven(channel, "location").unwrap_err().kind,
+            RNA_DRIVEN
+        );
+        assert_eq!(
+            engine
+                .set_json(channel, "location", json!([1.0, 0.0, 0.0]))
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn socket_component_write_only_checks_target_component() -> Result<()> {
+        let mut engine = factory()?;
+        let mat = engine.create(Kind::Material, "Mat")?;
+        engine.enable_nodes(mat)?;
+        let tree = engine.node_tree(mat)?.unwrap();
+        let bsdf = engine.find_node(tree, "Principled BSDF")?;
+        let base = engine.find_socket(bsdf, "Base Color")?;
+        let _curve = engine.driver_add(base, "default_value", 1)?;
+        let path = "D.materials[\"Mat\"].node_tree.nodes[\"Principled BSDF\"].inputs[\"Base Color\"].default_value";
+        engine.rna_set_f64(&format!("{path}[0]"), 0.25)?;
+        assert_eq!(
+            engine
+                .rna_set_f64(&format!("{path}[1]"), 0.5)
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        assert_eq!(
+            engine
+                .set_vec(base, "default_value", &[0.1, 0.2, 0.3, 0.4])
+                .unwrap_err()
+                .kind,
+            RNA_DRIVEN
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn node_location_uses_available_schema_fields() -> Result<()> {
+        let mut engine = factory()?;
+        let (has_location, has_locx, has_locy) = {
+            let dna = engine.document().dna();
+            let sdna = dna
+                .find("bNode")
+                .ok_or_else(|| ShimError::missing("bNode"))?;
+            (
+                dna.field(sdna, "location").is_some(),
+                dna.field(sdna, "locx").is_some(),
+                dna.field(sdna, "locy").is_some(),
+            )
+        };
+        assert!(has_location || (has_locx && has_locy));
+        let mat = engine.create(Kind::Material, "Mat")?;
+        let tree = engine.create_node_tree(mat, "Tree")?;
+        let node = engine.create_node_at(tree, "ShaderNodeMath", "Math", [1.0, 2.0])?;
+        assert_eq!(engine.get_json(node, "location")?, json!([1.0, 2.0]));
+        engine.set_json(node, "location", json!([5.0, 6.0]))?;
+        assert_eq!(engine.get_json(node, "location")?, json!([5.0, 6.0]));
+        if has_location {
+            assert_eq!(engine.value(node)?.floats::<2>("location"), [5.0, 6.0]);
+        }
+        if has_locx {
+            assert!((engine.value(node)?.float("locx") - 5.0).abs() < 1e-6);
+        }
+        if has_locy {
+            assert!((engine.value(node)?.float("locy") - 6.0).abs() < 1e-6);
+        }
+
+        let mut old =
+            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cube293.blend"))?;
+        let dna = old.document().dna();
+        let sdna = dna.find("bNode").unwrap();
+        assert!(dna.field(sdna, "location").is_none());
+        assert!(dna.field(sdna, "locx").is_some());
+        assert!(dna.field(sdna, "locy").is_some());
+        let mat = old.create(Kind::Material, "Mat")?;
+        let tree = old.create_node_tree(mat, "Tree")?;
+        let node = old.create_node_at(tree, "ShaderNodeMath", "Math", [1.0, 2.0])?;
+        assert_eq!(old.get_json(node, "location")?, json!([1.0, 2.0]));
+        old.set_json(node, "location", json!([5.0, 6.0]))?;
+        assert_eq!(old.get_json(node, "location")?, json!([5.0, 6.0]));
+        assert!((old.value(node)?.float("locx") - 5.0).abs() < 1e-6);
+        assert!((old.value(node)?.float("locy") - 6.0).abs() < 1e-6);
+        Ok(())
+    }
+}
