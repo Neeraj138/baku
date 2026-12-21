@@ -10,6 +10,10 @@ name = "integration"
 path = "tests/integration.rs"
 
 [[test]]
+name = "pbt_oblit_pr5b"
+path = "../../tear/tests/pbt_oblit_pr5b.rs"
+
+[[test]]
 name = "pbt_oblit_pr5c"
 path = "../../tear/tests/pbt_oblit_pr5c.rs"
 required-features = ["test-hooks", "script"]
@@ -55,6 +59,8 @@ tempfile = "3"
 glam = "0.30"
 gltf = { version = "1.4", default-features = false, features = ["utils", "KHR_lights_punctual", "KHR_texture_transform", "allow_empty_texture", "extras"] }
 ufbx-write = { path = "../ufbx-write" }
+ufbx = "0.11.7"
+ruzstd = "0.9.1"
 meshopt-pure = "1.3.0"
 quick-xml = "0.42"
 draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco-encode"] }
@@ -83,7 +89,6 @@ ba-commands = { path = ".", features = ["test-hooks"] }
 flate2 = "1"
 ba-mcp = { path = "../ba-mcp" }
 image = { workspace = true }
-ufbx = "0.11.7"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }

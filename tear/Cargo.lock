@@ -279,10 +279,12 @@ dependencies = [
  "psychoscript-std",
  "quick-xml",
  "rayon",
+ "ruzstd 0.9.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "ufbx",
  "ufbx-write",
  "windows-sys 0.61.2",
 ]
