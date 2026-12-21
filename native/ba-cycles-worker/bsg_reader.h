@@ -30,6 +30,15 @@ inline void require(bool ok, const char *why)
     throw std::runtime_error(why);
 }
 
+// Blender 5.3 RNA resolution_x/y have a maximum of 65536. Cycles
+// computes both row strides and single-tile work sizes as signed ints.
+inline void check_frame_shape(uint32_t width, uint32_t height)
+{
+  require(width && height && width <= 65536 && height <= 65536 &&
+              uint64_t(width) * height <= INT32_MAX,
+          "invalid Cycles frame dimensions");
+}
+
 std::string hex(Bytes bytes);
 Hash digest(std::string_view data);
 
@@ -122,6 +131,8 @@ struct Material {
   ccl::Shader *shader;
   bool generated, uv, has_assets;
   Hash volume_marker{};
+  // Cycles moves the vertices of meshes with true displacement in place.
+  bool displaced = false;
 };
 struct TextureAsset {
   std::string path;

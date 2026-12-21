@@ -12,58 +12,7 @@ use std::collections::HashMap;
 mod bfont;
 mod builtin;
 
-const MAX_FONT_BYTES: usize = 64 << 20;
-const MAX_TEXT_BYTES: usize = 64 << 10;
-const MAX_CHARS: usize = 16_384;
-const MAX_POINTS_PER_GLYPH: usize = 16_384;
-const MAX_CONTOURS_PER_GLYPH: usize = 4_096;
-const MAX_TOTAL_POINTS: usize = 200_000;
-const MAX_TOTAL_CONTOURS: usize = 40_000;
-const MAX_FLAT_POINTS_PER_GLYPH: usize = 65_536;
-const MAX_COMPOSITE_DEPTH: usize = 8;
-const MAX_COMPONENTS: usize = 512;
-const MAX_VERTICES: usize = 500_000;
-const MAX_FACES: usize = 1_000_000;
-const MAX_WORK: usize = 20_000_000;
 const FLATNESS_EM: f64 = 0.00025;
-
-struct Budget {
-    points: usize,
-    contours: usize,
-    components: usize,
-    work: usize,
-}
-
-impl Budget {
-    fn new() -> Self {
-        Self {
-            points: 0,
-            contours: 0,
-            components: 0,
-            work: 0,
-        }
-    }
-
-    fn work(&mut self, amount: usize) -> Option<()> {
-        self.work = self.work.checked_add(amount)?;
-        (self.work <= MAX_WORK).then_some(())
-    }
-
-    fn points(&mut self, amount: usize) -> Option<()> {
-        self.points = self.points.checked_add(amount)?;
-        (self.points <= MAX_TOTAL_POINTS).then_some(())
-    }
-
-    fn contours(&mut self, amount: usize) -> Option<()> {
-        self.contours = self.contours.checked_add(amount)?;
-        (self.contours <= MAX_TOTAL_CONTOURS).then_some(())
-    }
-
-    fn components(&mut self, amount: usize) -> Option<()> {
-        self.components = self.components.checked_add(amount)?;
-        (self.components <= 65_536).then_some(())
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Transform {
@@ -149,7 +98,7 @@ enum Cmap<'a> {
 
 impl<'a> Font<'a> {
     fn parse(data: &'a [u8]) -> Option<Self> {
-        if data.len() < 12 || data.len() > MAX_FONT_BYTES {
+        if data.len() < 12 {
             return None;
         }
         let version = u32_at(data, 0)?;
@@ -157,7 +106,7 @@ impl<'a> Font<'a> {
             return None;
         }
         let num_tables = u16_at(data, 4)? as usize;
-        if num_tables == 0 || num_tables > 4_096 {
+        if num_tables == 0 {
             return None;
         }
         let dir_end = 12usize.checked_add(num_tables.checked_mul(16)?)?;
@@ -290,38 +239,38 @@ impl<'a> Font<'a> {
         u16_at(self.hmtx, index * 4)
     }
 
-    fn glyph(&self, gid: usize, budget: &mut Budget) -> Option<Vec<Vec<GlyphPoint>>> {
-        self.glyph_at(gid, Transform::IDENTITY, 0, budget)
-    }
-
-    fn glyph_at(
-        &self,
-        gid: usize,
-        transform: Transform,
-        depth: usize,
-        budget: &mut Budget,
-    ) -> Option<Vec<Vec<GlyphPoint>>> {
-        if depth > MAX_COMPOSITE_DEPTH {
-            return None;
+    fn glyph(&self, gid: usize) -> Option<Vec<Vec<GlyphPoint>>> {
+        // Track the current path, not all visited glyphs: a composite may
+        // legitimately use the same component at several different offsets.
+        let mut active = std::collections::HashSet::new();
+        let mut pending = vec![(gid, Some(Transform::IDENTITY))];
+        let mut contours = Vec::new();
+        while let Some((id, transform)) = pending.pop() {
+            let Some(transform) = transform else {
+                active.remove(&id);
+                continue;
+            };
+            let (start, end) = self.glyph_range(id)?;
+            if start == end {
+                continue;
+            }
+            let bytes = self.glyf.get(start..end)?;
+            if bytes.len() < 10 {
+                return None;
+            }
+            let count = i16_at(bytes, 0)?;
+            if count > 0 {
+                contours.extend(self.simple_glyph(bytes, count as usize, transform)?);
+            } else if count < 0 {
+                if !active.insert(id) {
+                    return None;
+                }
+                pending.push((id, None));
+                let children = self.components(bytes, transform)?;
+                pending.extend(children.into_iter().rev().map(|(id, t)| (id, Some(t))));
+            }
         }
-        let (start, end) = self.glyph_range(gid)?;
-        if start == end {
-            return Some(Vec::new());
-        }
-        let bytes = self.glyf.get(start..end)?;
-        if bytes.len() < 10 {
-            return None;
-        }
-        let contour_count = i16_at(bytes, 0)?;
-        if contour_count == 0 {
-            return Some(Vec::new());
-        }
-        budget.work(bytes.len())?;
-        if contour_count > 0 {
-            self.simple_glyph(bytes, contour_count as usize, transform, budget)
-        } else {
-            self.composite_glyph(bytes, transform, depth, budget)
-        }
+        Some(contours)
     }
 
     fn simple_glyph(
@@ -329,12 +278,10 @@ impl<'a> Font<'a> {
         bytes: &[u8],
         contour_count: usize,
         transform: Transform,
-        budget: &mut Budget,
     ) -> Option<Vec<Vec<GlyphPoint>>> {
-        if contour_count == 0 || contour_count > MAX_CONTOURS_PER_GLYPH {
+        if contour_count == 0 {
             return None;
         }
-        budget.contours(contour_count)?;
         let ends_at = 10usize;
         let ends_len = contour_count.checked_mul(2)?;
         let instr_at = ends_at.checked_add(ends_len)?;
@@ -356,10 +303,9 @@ impl<'a> Font<'a> {
             end_pts.push(end);
         }
         let num_points = end_pts.last().copied()?.checked_add(1)?;
-        if num_points == 0 || num_points > MAX_POINTS_PER_GLYPH {
+        if num_points == 0 {
             return None;
         }
-        budget.points(num_points)?;
         let mut flags = Vec::with_capacity(num_points);
         while flags.len() < num_points {
             let flag = *bytes.get(pos)?;
@@ -391,9 +337,6 @@ impl<'a> Font<'a> {
                 v
             };
             x = x.checked_add(dx)?;
-            if !(-1_000_000..=1_000_000).contains(&x) {
-                return None;
-            }
             xs.push(x as f64);
         }
         let mut ys = Vec::with_capacity(num_points);
@@ -411,9 +354,6 @@ impl<'a> Font<'a> {
                 v
             };
             y = y.checked_add(dy)?;
-            if !(-1_000_000..=1_000_000).contains(&y) {
-                return None;
-            }
             ys.push(y as f64);
         }
         let mut contours = Vec::with_capacity(contour_count);
@@ -437,22 +377,10 @@ impl<'a> Font<'a> {
         Some(contours)
     }
 
-    fn composite_glyph(
-        &self,
-        bytes: &[u8],
-        transform: Transform,
-        depth: usize,
-        budget: &mut Budget,
-    ) -> Option<Vec<Vec<GlyphPoint>>> {
+    fn components(&self, bytes: &[u8], transform: Transform) -> Option<Vec<(usize, Transform)>> {
         let mut pos = 10usize;
-        let mut components = 0usize;
-        let mut contours: Vec<Vec<GlyphPoint>> = Vec::new();
+        let mut components = Vec::new();
         loop {
-            components = components.checked_add(1)?;
-            if components > MAX_COMPONENTS {
-                return None;
-            }
-            budget.components(1)?;
             let flags = u16_at(bytes, pos)?;
             let child_gid = u16_at(bytes, pos + 2)? as usize;
             pos = pos.checked_add(4)?;
@@ -507,8 +435,7 @@ impl<'a> Font<'a> {
                 dx: transform.xx * local.dx + transform.xy * local.dy + transform.dx,
                 dy: transform.yx * local.dx + transform.yy * local.dy + transform.dy,
             };
-            let mut child = self.glyph_at(child_gid, combined, depth + 1, budget)?;
-            contours.append(&mut child);
+            components.push((child_gid, combined));
             if flags & 0x0020 == 0 {
                 if flags & 0x0100 != 0 {
                     let instr_len = u16_at(bytes, pos)? as usize;
@@ -520,7 +447,7 @@ impl<'a> Font<'a> {
                 break;
             }
         }
-        Some(contours)
+        Some(components)
     }
 }
 
@@ -530,7 +457,7 @@ impl<'a> Cmap<'a> {
             return None;
         }
         let count = u16_at(bytes, 2)? as usize;
-        if count == 0 || count > 512 {
+        if count == 0 {
             return None;
         }
         let mut best: Option<(u8, u32, u16)> = None;
@@ -572,9 +499,6 @@ impl<'a> Cmap<'a> {
                     return None;
                 }
                 let seg_count = seg_count_x2 / 2;
-                if seg_count > 16_385 {
-                    return None;
-                }
                 let length = usize::from(u16_at(sub, 2)?);
                 if length > sub.len() || length < 16 + seg_count * 8 {
                     return None;
@@ -609,10 +533,7 @@ impl<'a> Cmap<'a> {
             12 => {
                 let length = usize::try_from(u32_at(sub, 4)?).ok()?;
                 let groups = usize::try_from(u32_at(sub, 12)?).ok()?;
-                if groups > 100_000
-                    || length > sub.len()
-                    || length < 16usize.checked_add(groups.checked_mul(12)?)?
-                {
+                if length > sub.len() || length < 16usize.checked_add(groups.checked_mul(12)?)? {
                     return None;
                 }
                 let table = sub.get(..length)?;
@@ -714,44 +635,56 @@ fn flatten_quadratic(
     p1: [f64; 2],
     p2: [f64; 2],
     tolerance: f64,
-    depth: usize,
     out: &mut Vec<[f64; 2]>,
-    budget: &mut Budget,
 ) -> Option<()> {
-    let dx = p2[0] - p0[0];
-    let dy = p2[1] - p0[1];
-    let len2 = dx * dx + dy * dy;
-    let flat = if len2 <= 1e-24 {
-        let ex = p1[0] - p0[0];
-        let ey = p1[1] - p0[1];
-        ex * ex + ey * ey <= tolerance * tolerance
-    } else {
-        let cross = dx * (p1[1] - p0[1]) - dy * (p1[0] - p0[0]);
-        cross * cross <= tolerance * tolerance * len2
-    };
-    if flat || depth >= 8 {
-        if out.len() >= MAX_POINTS_PER_GLYPH {
-            return None;
-        }
-        out.push(p2);
-        return Some(());
-    }
-    if out.len() >= MAX_POINTS_PER_GLYPH {
+    // Subdivision cannot resolve the requested tolerance when adjacent
+    // representable coordinates are already farther apart than that.
+    if !tolerance.is_finite()
+        || tolerance <= 0.
+        || [p0, p1, p2]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite() || v.abs().next_up() - v.abs() > tolerance)
+    {
         return None;
     }
-    let p01 = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
-    let p12 = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
-    let mid = [(p01[0] + p12[0]) * 0.5, (p01[1] + p12[1]) * 0.5];
-    budget.work(1)?;
-    flatten_quadratic(p0, p01, mid, tolerance, depth + 1, out, budget)?;
-    flatten_quadratic(mid, p12, p2, tolerance, depth + 1, out, budget)
+    // The control point lies within half the second difference of its
+    // chord, and each split quarters that distance. This many splits reach
+    // the tolerance in exact arithmetic; one more absorbs rounding.
+    let mut bound = (p0[0] - 2. * p1[0] + p2[0]).hypot(p0[1] - 2. * p1[1] + p2[1]) * 0.5;
+    let mut levels = 1u32;
+    while bound > tolerance {
+        bound *= 0.25;
+        levels += 1;
+    }
+    let mut pending = vec![(p0, p1, p2, levels)];
+    while let Some((p0, p1, p2, levels)) = pending.pop() {
+        let dx = p2[0] - p0[0];
+        let dy = p2[1] - p0[1];
+        let len2 = dx * dx + dy * dy;
+        let flat = if len2 <= 1e-24 {
+            let ex = p1[0] - p0[0];
+            let ey = p1[1] - p0[1];
+            ex * ex + ey * ey <= tolerance * tolerance
+        } else {
+            let cross = dx * (p1[1] - p0[1]) - dy * (p1[0] - p0[0]);
+            cross * cross <= tolerance * tolerance * len2
+        };
+        if flat || levels == 0 {
+            out.push(p2);
+            continue;
+        }
+        let midpoint = |a: [f64; 2], b: [f64; 2]| [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
+        let p01 = midpoint(p0, p1);
+        let p12 = midpoint(p1, p2);
+        let mid = midpoint(p01, p12);
+        pending.push((mid, p12, p2, levels - 1));
+        pending.push((p0, p01, mid, levels - 1));
+    }
+    Some(())
 }
 
-fn flatten_contour(
-    points: &[GlyphPoint],
-    tolerance: f64,
-    budget: &mut Budget,
-) -> Option<Vec<[f64; 2]>> {
+fn flatten_contour(points: &[GlyphPoint], tolerance: f64) -> Option<Vec<[f64; 2]>> {
     let n = points.len();
     if n == 0 {
         return None;
@@ -778,17 +711,17 @@ fn flatten_contour(
                 let next = seq[i + 1];
                 if next.on {
                     let end = [next.x, next.y];
-                    flatten_quadratic(cur, [p.x, p.y], end, tolerance, 0, &mut out, budget)?;
+                    flatten_quadratic(cur, [p.x, p.y], end, tolerance, &mut out)?;
                     cur = end;
                     i += 2;
                 } else {
-                    let mid = [(p.x + next.x) * 0.5, (p.y + next.y) * 0.5];
-                    flatten_quadratic(cur, [p.x, p.y], mid, tolerance, 0, &mut out, budget)?;
+                    let mid = [p.x.midpoint(next.x), p.y.midpoint(next.y)];
+                    flatten_quadratic(cur, [p.x, p.y], mid, tolerance, &mut out)?;
                     cur = mid;
                     i += 1;
                 }
             } else {
-                flatten_quadratic(cur, [p.x, p.y], start, tolerance, 0, &mut out, budget)?;
+                flatten_quadratic(cur, [p.x, p.y], start, tolerance, &mut out)?;
                 cur = start;
                 i += 1;
             }
@@ -798,8 +731,8 @@ fn flatten_contour(
         }
     } else {
         let start = [
-            (points[n - 1].x + points[0].x) * 0.5,
-            (points[n - 1].y + points[0].y) * 0.5,
+            points[n - 1].x.midpoint(points[0].x),
+            points[n - 1].y.midpoint(points[0].y),
         ];
         out.push(start);
         let mut cur = start;
@@ -810,8 +743,8 @@ fn flatten_contour(
             } else {
                 [points[0].x, points[0].y]
             };
-            let end = [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
-            flatten_quadratic(cur, p, end, tolerance, 0, &mut out, budget)?;
+            let end = [p[0].midpoint(q[0]), p[1].midpoint(q[1])];
+            flatten_quadratic(cur, p, end, tolerance, &mut out)?;
             cur = end;
         }
     }
@@ -927,20 +860,11 @@ fn build_glyph_geom(
     units: f64,
     scale: f64,
     cursor: f64,
-    budget: &mut Budget,
 ) -> Option<GlyphGeom> {
     let tolerance = (units * FLATNESS_EM).max(0.001);
     let mut rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(contours.len());
-    let mut flat_points = 0usize;
     for contour in contours {
-        let ring = flatten_contour(contour, tolerance, budget)?;
-        if ring.len() > MAX_POINTS_PER_GLYPH {
-            return None;
-        }
-        flat_points = flat_points.checked_add(ring.len())?;
-        if flat_points > MAX_FLAT_POINTS_PER_GLYPH {
-            return None;
-        }
+        let ring = flatten_contour(contour, tolerance)?;
         if signed_area(&ring).abs() <= 1e-8 {
             return None;
         }
@@ -968,7 +892,6 @@ fn build_glyph_geom(
             if i == j {
                 continue;
             }
-            budget.work(rings[j].len())?;
             let contained = point_in_ring(sample, &rings[j])?;
             if contained {
                 let area = areas[j].abs();
@@ -1012,7 +935,7 @@ fn build_glyph_geom(
                 holes.push(ring_ids[j].clone());
             }
         }
-        let tris = triangulate_group(&ring_ids[i], &holes, &points, budget)?;
+        let tris = triangulate_group(&ring_ids[i], &holes, &points)?;
         triangles.extend_from_slice(&tris);
     }
     Some(GlyphGeom {
@@ -1043,17 +966,14 @@ fn segment_is_clear(
     holes: &[Vec<usize>],
     current_hole: &[usize],
     points: &[[f64; 2]],
-    budget: &mut Budget,
 ) -> Option<bool> {
     let mid = [(h[0] + m[0]) * 0.5, (h[1] + m[1]) * 0.5];
     let poly_pts: Vec<[f64; 2]> = poly.iter().map(|v| v.p).collect();
-    budget.work(poly.len())?;
     if point_in_ring(mid, &poly_pts) != Some(true) {
         return Some(false);
     }
     let n = poly.len();
     for i in 0..n {
-        budget.work(1)?;
         if !edge_is_clear(h, m, poly[i].p, poly[(i + 1) % n].p) {
             return Some(false);
         }
@@ -1065,7 +985,6 @@ fn segment_is_clear(
     {
         let len = hole.len();
         for i in 0..len {
-            budget.work(1)?;
             let a = points[hole[i]];
             let b = points[hole[(i + 1) % len]];
             if !edge_is_clear(h, m, a, b) {
@@ -1080,7 +999,6 @@ fn triangulate_group(
     outer: &[usize],
     holes: &[Vec<usize>],
     points: &[[f64; 2]],
-    budget: &mut Budget,
 ) -> Option<Vec<[usize; 3]>> {
     if outer.len() < 3 {
         return None;
@@ -1122,9 +1040,8 @@ fn triangulate_group(
         });
         let mut bridge = None;
         for &mi in &candidates {
-            budget.work(1)?;
             let m = poly[mi].p;
-            if segment_is_clear(h, m, &poly, &remaining, &hole, points, budget)? {
+            if segment_is_clear(h, m, &poly, &remaining, &hole, points)? {
                 bridge = Some(mi);
                 break;
             }
@@ -1142,7 +1059,7 @@ fn triangulate_group(
         next_poly.extend_from_slice(&poly[mi..]);
         poly = next_poly;
     }
-    ear_clip(&poly, budget)
+    ear_clip(&poly)
 }
 
 fn point_in_triangle(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
@@ -1150,7 +1067,7 @@ fn point_in_triangle(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool
     orient(a, b, p) >= -eps && orient(b, c, p) >= -eps && orient(c, a, p) >= -eps
 }
 
-fn ear_clip(poly: &[PolyPoint], budget: &mut Budget) -> Option<Vec<[usize; 3]>> {
+fn ear_clip(poly: &[PolyPoint]) -> Option<Vec<[usize; 3]>> {
     if poly.len() < 3 {
         return None;
     }
@@ -1161,7 +1078,6 @@ fn ear_clip(poly: &[PolyPoint], budget: &mut Budget) -> Option<Vec<[usize; 3]>> 
         let n = ring.len();
         let mut ear = None;
         for step in 0..n {
-            budget.work(1)?;
             let j = (cursor + step) % n;
             let ia = ring[(j + n - 1) % n];
             let ib = ring[j];
@@ -1174,7 +1090,6 @@ fn ear_clip(poly: &[PolyPoint], budget: &mut Budget) -> Option<Vec<[usize; 3]>> 
             }
             let mut blocked = false;
             for &q in &ring {
-                budget.work(1)?;
                 // Hole bridges repeat vertex IDs. Other points on the
                 // diagonal block the ear to avoid leaving a T junction.
                 if [ia, ib, ic].iter().any(|&j| poly[j].id == poly[q].id) {
@@ -1214,7 +1129,7 @@ fn packed_font<'a>(vfont: Value<'a>) -> Option<&'a [u8]> {
         return None;
     }
     let size = usize::try_from(packed.int("size")).ok()?;
-    if size == 0 || size > MAX_FONT_BYTES {
+    if size == 0 {
         return None;
     }
     packed.data("data")?.get(..size)
@@ -1237,7 +1152,7 @@ fn curve_value<'a>(file: &'a Blend<'_>, old: u64) -> Option<Value<'a>> {
 ///
 /// `old` may be a `Curve` (FONT) ID block or an `Object` whose data is one.
 /// Only explicitly supported simple cases produce a mesh; missing packed font
-/// data, unsupported tables/features, malformed fonts and budget overflows
+/// data, unsupported tables/features, malformed fonts and index overflows
 /// return `None`.
 pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
     let curve = curve_value(file, old)?;
@@ -1304,9 +1219,6 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
 
     let str_ptr = curve.data("str")?;
     let len = usize::try_from(curve.int("len_bytes").max(curve.int("len"))).ok()?;
-    if len > MAX_TEXT_BYTES {
-        return None;
-    }
     let raw = if len == 0 {
         let n = str_ptr
             .iter()
@@ -1321,7 +1233,7 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
         None => raw,
     };
     let text = std::str::from_utf8(text_bytes).ok()?;
-    if text.is_empty() || text.chars().count() > MAX_CHARS {
+    if text.is_empty() {
         return None;
     }
     for ch in text.chars() {
@@ -1331,7 +1243,6 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
     }
 
     let scale = size / font.height;
-    let mut budget = Budget::new();
     let mut glyphs: Vec<GlyphGeom> = Vec::new();
     let mut cursor = 0.0f64;
     let mut min_x = f64::INFINITY;
@@ -1342,10 +1253,10 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
         if gid >= font.num_glyphs {
             return None;
         }
-        let contours = font.glyph(gid, &mut budget)?;
+        let contours = font.glyph(gid)?;
         let advance = f64::from(font.advance(gid)?);
         if !contours.is_empty() {
-            let geom = build_glyph_geom(&contours, font.units, scale, cursor, &mut budget)?;
+            let geom = build_glyph_geom(&contours, font.units, scale, cursor)?;
             for p in &geom.points {
                 if !p[0].is_finite() || !p[1].is_finite() {
                     return None;
@@ -1402,7 +1313,7 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
         } else {
             count
         };
-        if positions.len().checked_add(add_vertices)? > MAX_VERTICES {
+        if i32::try_from(positions.len().checked_add(add_vertices)?).is_err() {
             return None;
         }
         let mut front = Vec::with_capacity(count);
@@ -1429,7 +1340,7 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
         };
         let cap_count = geom.triangles.len() * if extruded { 2 } else { 1 };
         let face_add = cap_count.checked_add(side_count)?;
-        if faces.len().checked_add(face_add)? > MAX_FACES {
+        if i32::try_from(faces.len().checked_add(face_add)?).is_err() {
             return None;
         }
         for tri in &geom.triangles {
@@ -1479,14 +1390,14 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
             let edge = if let Some(&idx) = edge_lookup.get(&key) {
                 idx
             } else {
-                let idx = edges.len() as i32;
+                let idx = i32::try_from(edges.len()).ok()?;
                 edges.push([key.0 as i32, key.1 as i32]);
                 edge_lookup.insert(key, idx);
                 idx
             };
             corner_edges.push(edge);
         }
-        face_offsets.push(corner_verts.len() as i32);
+        face_offsets.push(i32::try_from(corner_verts.len()).ok()?);
     }
 
     let mut acc = vec![[0.0f64; 3]; positions.len()];
@@ -1551,6 +1462,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unrepresentable_glyph_curves_stop_before_subdivision() {
+        for value in [f64::NAN, f64::INFINITY, 1e20, -1e80] {
+            let mut points = Vec::new();
+            assert!(
+                flatten_quadratic([0., 0.], [value, 1.], [1., 0.], 0.25, &mut points).is_none()
+            );
+            assert!(points.is_empty());
+        }
+    }
+
+    #[test]
+    fn steep_glyph_curves_end_at_the_derived_depth() {
+        // Second difference 2e6 at tolerance 0.25: twelve quarterings.
+        let (p0, p1, p2) = ([0., 0.], [1e6, 1e6], [0., 2e6]);
+        let mut points = Vec::new();
+        flatten_quadratic(p0, p1, p2, 0.25, &mut points).unwrap();
+        assert_eq!(points.last(), Some(&p2));
+        assert!(points.len() > 256 && points.len() <= 1 << 13);
+        for pair in points.windows(2) {
+            assert!(pair[0][1] < pair[1][1]);
+        }
+    }
+
+    #[test]
     fn counter_remains_open_after_outline_tessellation() {
         let points = [
             [0., 0.],
@@ -1562,13 +1497,7 @@ mod tests {
             [3., 4.],
             [3., 1.],
         ];
-        let tris = triangulate_group(
-            &[0, 1, 2, 3],
-            &[vec![4, 5, 6, 7]],
-            &points,
-            &mut Budget::new(),
-        )
-        .unwrap();
+        let tris = triangulate_group(&[0, 1, 2, 3], &[vec![4, 5, 6, 7]], &points).unwrap();
         let mut area = 0.;
         for [a, b, c] in tris {
             let twice = orient(points[a], points[b], points[c]);

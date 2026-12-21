@@ -1,6 +1,7 @@
 #include "live.h"
 #include "bake.h"
 #include "external.h"
+#include "cycles_limits.h"
 #include <iostream>
 #include "control.h"
 #include "optix_sync.h"
@@ -57,14 +58,20 @@ struct Stream final : OutputDriver {
   std::exception_ptr error;
   std::future<void> display_ready;
 
-  Stream(Session &session, Mailbox &mail, bool oidn) : session(session), mail(mail), oidn(oidn) {}
+  const int work_states;
+
+  Stream(Session &session, Mailbox &mail, bool oidn)
+      : session(session), mail(mail), oidn(oidn), work_states(gpu_work_states(*session.device))
+  {
+  }
 
   void prepare(const fs::path &scratch, SessionParams &params)
   {
-    auto descriptor = load(request.scene, 128 + 64 * 262144);
-    auto arena = load(request.arena, 1ull << 30);
+    auto descriptor = load(request.scene);
+    auto arena = load(request.arena);
     Store store(descriptor, arena);
     require(request.revision == store.revision, "control/BSG1 revision mismatch");
+    check_gpu_work(work_states, request.width, request.height, request.milestones.back());
     const bool first = !sync.width;
     auto &scene = *session.scene;
     const auto previous = settings.profile;
@@ -93,8 +100,11 @@ struct Stream final : OutputDriver {
     scene.integrator->set_seed(settings.seed);
     // Final-only farm renders never publish denoised pixels. Avoid building
     // an OIDN/OptiX denoising pipeline when no milestone can consume it.
-    scene.integrator->set_use_denoise(request.denoise_start &&
-                                      (oidn || request.milestones.size() > 1));
+    const bool denoise = request.denoise_start && (oidn || request.milestones.size() > 1);
+    if (denoise)
+      check_denoise(scene, settings.width, settings.height,
+                    !oidn && params.device.type == DEVICE_OPTIX);
+    scene.integrator->set_use_denoise(denoise);
     scene.integrator->set_denoise_start_sample(request.denoise_start);
     params.samples = settings.samples;
     params.use_sample_subset = true;
@@ -167,8 +177,8 @@ struct Stream final : OutputDriver {
 // commands: a later input line must never silently drop a requested bake.
 void bake_request(const Request &job, SessionParams params, const fs::path &scratch)
 {
-  auto descriptor = load(job.scene, 128 + 64 * 262144);
-  auto arena = load(job.arena, 1ull << 30);
+  auto descriptor = load(job.scene);
+  auto arena = load(job.arena);
   Store store(descriptor, arena);
   require(job.revision == store.revision, "control/BSG1 revision mismatch");
   SceneParams scene_params;
