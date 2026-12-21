@@ -104,7 +104,7 @@ fn sample_frame(
         skins,
         poses,
         linked,
-    } = rigs::evaluate(file, dir, &objects, frame);
+    } = rigs::evaluate_pose(file, dir, &objects, frame);
     let mut scene = Scene::default();
     for object in &objects {
         if membership.is_some_and(|set| !set.contains(&object.old)) {
