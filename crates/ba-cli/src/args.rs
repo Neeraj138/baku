@@ -75,7 +75,7 @@ pub enum Invocation {
     Guide,
     Update(Vec<String>),
     Changelog(Vec<String>),
-    /// "ba describe" / "ba help" (no argument means help).
+    /// Command descriptions and guide topic lookups.
     Describe(Vec<String>),
     Commands(Vec<String>),
     Search(Vec<String>),
@@ -218,6 +218,8 @@ fn set_edit(args: &mut McpArgs, value: &str) -> Result<(), CliError> {
 
 #[derive(Debug, Clone)]
 pub struct Parsed {
+    /// Original command before alias expansion, if present.
+    pub command: Option<String>,
     pub globals: Globals,
     pub invocation: Invocation,
 }
@@ -286,12 +288,14 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         // Before the command, -h/--help and -V/--version short-circuit.
         if command.is_none() && (arg == "-h" || arg == "--help") {
             return Ok(Parsed {
+                command: None,
                 globals,
                 invocation: Invocation::Help,
             });
         }
         if command.is_none() && (arg == "-V" || arg == "--version") {
             return Ok(Parsed {
+                command: None,
                 globals,
                 invocation: Invocation::Version,
             });
@@ -405,6 +409,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
 
     let Some(command) = command else {
         return Ok(Parsed {
+            command: None,
             globals,
             invocation: Invocation::Help,
         });
@@ -416,6 +421,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         .any(|arg| arg == "-h" || arg == "--help");
     if wants_help && let Some(text) = subcommand_help(&command, rest.first()) {
         return Ok(Parsed {
+            command: Some(command),
             globals,
             invocation: Invocation::SubHelp(text),
         });
@@ -430,16 +436,8 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
     }
     let invocation = match command.as_str() {
         "commands" => Invocation::Commands(rest),
-        "describe" => Invocation::Describe(rest),
-        "help" => {
-            if !rest.is_empty() {
-                eprintln!(
-                    "[ba] warning: ba help <command> is deprecated; use ba describe <command> instead"
-                );
-            }
-            Invocation::Describe(rest)
-        }
-        "guide" => Invocation::Guide,
+        "guide" if rest.is_empty() => Invocation::Guide,
+        "guide" | "help" | "describe" => Invocation::Describe(rest),
         "update" => Invocation::Update(rest),
         "changelog" => Invocation::Changelog(rest),
         "search" => Invocation::Search(rest),
@@ -586,6 +584,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         },
     };
     Ok(Parsed {
+        command: Some(command),
         globals,
         invocation,
     })
@@ -850,13 +849,15 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "JSON array); relative paths are made absolute. --post '{\"preview\": {\"path\": \"/tmp/p.png\"}}'\n",
             "renders one preview after a successful caller program.\n"
         ),
-        "guide" => {
-            "Usage: ba guide\n\nPrint the guide: what to use when, the workflow, errors, jobs and sessions.\n"
-        }
+        "guide" | "help" => concat!(
+            "Usage: ba guide [TOPIC|CMD]\n       ba help [TOPIC|CMD]\n\n",
+            "Print the full reference, one topic (e.g. physics or \"The loop\"),\n",
+            "or a command description (e.g. render.sequence).\n"
+        ),
         "commands" => {
             "Usage: ba commands [--full] [--json] [--category NAME]\n\nList each category with its commands; --full adds every summary (or every spec with --json).\n"
         }
-        "describe" | "help" => {
+        "describe" => {
             "Usage: ba describe <command> [--full] [--json]\n       ba describe --errors [--json]\n\nPrint a command's signature (parameters with types, units and defaults, result keys)\nand one example; --full adds the full description, parameter texts, result schema and\nevery example. --errors lists every error code with its meaning, fix and retryability.\n"
         }
         "search" => {
@@ -1292,6 +1293,15 @@ mod tests {
             Invocation::Help
         ));
         assert!(matches!(parsed_for(&[]).invocation, Invocation::Help));
+    }
+
+    #[test]
+    fn describe_and_help_retain_their_command_after_global_flags() {
+        for command in ["describe", "help"] {
+            let parsed = parsed_for(&["--session", "guide", command, "--pretty"]);
+            assert_eq!(parsed.command.as_deref(), Some(command));
+            assert!(matches!(parsed.invocation, Invocation::Describe(args) if args.is_empty()));
+        }
     }
 
     #[test]
