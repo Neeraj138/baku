@@ -18,6 +18,11 @@ name = "pbt_oblit_pr5c"
 path = "../../tear/tests/pbt_oblit_pr5c.rs"
 required-features = ["test-hooks", "script"]
 
+[[test]]
+name = "pbt_oblit_pr6"
+path = "../../tear/tests/pbt_oblit_pr6.rs"
+required-features = ["script"]
+
 [dependencies]
 ba-edit = { path = "../ba-edit" }
 exr.workspace = true
