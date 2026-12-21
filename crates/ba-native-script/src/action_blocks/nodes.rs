@@ -103,6 +103,11 @@ impl Blocks<'_> {
         let mut storage = match ty {
             "ShaderNodeTexNoise" => self.record("NodeTexNoise")?,
             "ShaderNodeTexImage" => self.record("NodeTexImage")?,
+            "ShaderNodeTexVoronoi" => self.record("NodeTexVoronoi")?,
+            "ShaderNodeTexWave" => self.record("NodeTexWave")?,
+            "ShaderNodeTexChecker" => self.record("NodeTexChecker")?,
+            "ShaderNodeTexGradient" => self.record("NodeTexGradient")?,
+            "ShaderNodeTexSky" => self.record("NodeTexSky")?,
             "ShaderNodeValToRGB" => self.record("ColorBand")?,
             _ => return Ok(0),
         };
@@ -145,7 +150,68 @@ impl Blocks<'_> {
                 storage.set("dimensions", dimensions)?;
                 storage.set("type", 1)?;
                 storage.set("normalize", 1)?;
-            } else {
+            } else if ty == "ShaderNodeTexVoronoi" {
+                let dimensions = match n["props"]["voronoi_dimensions"].as_str() {
+                    Some("1D") => 1,
+                    Some("2D") => 2,
+                    Some("4D") => 4,
+                    _ => 3,
+                };
+                let _ = storage.set("dimensions", dimensions);
+                let _ = storage.set("feature", 0);
+                let _ = storage.set("distance", 0);
+                let _ = storage.set("normalize", 1);
+            } else if ty == "ShaderNodeTexWave" {
+                let wave_type = u64::from(n["props"]["wave_type"].as_str() == Some("RINGS"));
+                let _ = storage.set("wave_type", wave_type);
+                let _ = storage.set("bands_direction", 0);
+                let _ = storage.set("rings_direction", 0);
+                let _ = storage.set("wave_profile", 0);
+            } else if ty == "ShaderNodeTexGradient" {
+                let _ = storage.set("gradient_type", 0);
+            } else if ty == "ShaderNodeTexSky" {
+                let props = &n["props"];
+                let model = match props["sky_type"].as_str().unwrap_or("NISHITA") {
+                    "PREETHAM" => 0,
+                    "HOSEK_WILKIE" => 1,
+                    "MULTIPLE_SCATTERING" => 3,
+                    _ => 2, // NISHITA
+                };
+                let _ = storage.set("sky_model", model);
+                let disc = u64::from(props["sun_disc"].as_bool().unwrap_or(true));
+                let _ = storage.set("sun_disc", disc);
+                let elev = props["sun_elevation"].as_f64().unwrap_or(0.261_799) as f32;
+                let rot = props["sun_rotation"].as_f64().unwrap_or(0.0) as f32;
+                let dir = props["sun_direction"]
+                    .as_array()
+                    .filter(|a| a.len() == 3)
+                    .map(|a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(1.0) as f32])
+                    .unwrap_or_else(|| {
+                        let ce = elev.cos();
+                        [rot.sin() * ce, -rot.cos() * ce, elev.sin()]
+                    });
+                let _ = storage.floats("sun_direction", &dir);
+                for (key, def) in [
+                    ("turbidity", 2.2f32),
+                    ("ground_albedo", 0.3),
+                    ("sun_size", 0.009_512),
+                    ("sun_intensity", 1.0),
+                    ("sun_elevation", elev),
+                    ("sun_rotation", rot),
+                    ("altitude", 0.0),
+                    ("air_density", 1.0),
+                    ("ozone_density", 1.0),
+                ] {
+                    let v = props[key].as_f64().map_or(def, |x| x as f32);
+                    let _ = storage.float(key, v);
+                }
+                let dust = props["dust_density"]
+                    .as_f64()
+                    .or_else(|| props["aerosol_density"].as_f64())
+                    .map_or(1.0f32, |x| x as f32);
+                let _ = storage.float("dust_density", dust);
+                let _ = storage.float("aerosol_density", dust);
+            } else if ty == "ShaderNodeTexImage" {
                 storage.set(
                     "iuser.frames",
                     n["image_user"]["frame_duration"].as_u64().unwrap_or(1),
@@ -164,9 +230,9 @@ fn socket(name: &str, value: &Value) -> (&'static str, u64) {
     match name {
         "Surface" | "Shader" | "BSDF" | "Emission" | "Background" | "Volume" => ("Shader", 3),
         "Vector" | "Normal" | "Object" | "Generated" | "UV" | "Tangent" | "Coat Normal"
-        | "Displacement" => ("Vector", 1),
-        "Color" | "Base Color" | "Emission Color" | "Coat Tint" | "Specular Tint"
-        | "Sheen Tint" => ("Color", 2),
+        | "Displacement" | "Location" | "Rotation" | "Scale" | "Position" => ("Vector", 1),
+        "Color" | "Color1" | "Color2" | "Base Color" | "Emission Color" | "Coat Tint"
+        | "Specular Tint" | "Sheen Tint" => ("Color", 2),
         _ if value.is_boolean() => ("Bool", 4),
         _ if value.as_array().is_some_and(|a| a.len() == 4) => ("Color", 2),
         _ if value.is_array() => ("Vector", 1),
@@ -187,6 +253,17 @@ fn node_type(s: &str) -> Result<u64> {
         "ShaderNodeValToRGB" => 104,
         "ShaderNodeEmission" => 133,
         "ShaderNodeBsdfGlass" => 132,
+        // Upstream Blender BKE_node_legacy_types.hh SH_NODE_* integer IDs.
+        "ShaderNodeMixRGB" => 103,
+        "ShaderNodeMapping" => 109,
+        "ShaderNodeTexSky" => 145,
+        "ShaderNodeTexGradient" => 146,
+        "ShaderNodeTexVoronoi" => 147,
+        "ShaderNodeTexWave" => 149,
+        "ShaderNodeTexChecker" => 164,
+        "ShaderNodeAmbientOcclusion" => 172,
+        "ShaderNodeSeparateXYZ" => 188,
+        "ShaderNodeBevel" => 197,
         _ => return Err(crate::fallback(format!("blend.shader: {s}"))),
     })
 }
@@ -233,6 +310,24 @@ fn tree(
         if ty == "ShaderNodeBsdfPrincipled" {
             r.set("custom1", 4)?;
             r.set("custom2", 6)?;
+        } else if ty == "ShaderNodeAmbientOcclusion" {
+            let samples = n["props"]["samples"].as_u64().unwrap_or(16).clamp(1, 128);
+            let only_local = u64::from(n["props"]["only_local"] == true);
+            r.set("custom1", samples)?;
+            r.set("custom2", only_local << 1)?;
+        } else if ty == "ShaderNodeBevel" {
+            let samples = n["props"]["samples"].as_u64().unwrap_or(4).clamp(1, 16);
+            r.set("custom1", samples)?;
+        } else if ty == "ShaderNodeMixRGB" {
+            let blend = match n["props"]["blend_type"].as_str() {
+                Some("MULTIPLY") => 2,
+                Some("ADD") => 1,
+                Some("SUBTRACT") => 3,
+                Some("SCREEN") => 4,
+                _ => 0,
+            };
+            r.set("custom1", blend)?;
+            r.set("custom2", u64::from(n["props"]["use_clamp"] == true) << 1)?;
         }
         if let Some(img) = n["image"].as_str() {
             r.set("id", *images.get(img).context("missing image")?)?;
@@ -240,6 +335,11 @@ fn tree(
         r.set("storage", b.storage(n, ty)?)?;
         for output in [false, true] {
             let mut values = Vec::new();
+            if output && ty == "ShaderNodeSeparateXYZ" {
+                for axis in ["X", "Y", "Z"] {
+                    values.push((axis, &Value::Null));
+                }
+            }
             if !output {
                 for input in n["inputs"].as_array().into_iter().flatten() {
                     let name = input["name"].as_str().context("missing input name")?;
@@ -269,7 +369,14 @@ fn tree(
                 s.text("name", name)?;
                 s.text(
                     "identifier",
-                    if name == "Factor" && matches!(ty, "ShaderNodeValToRGB" | "ShaderNodeTexNoise")
+                    if (name == "Factor" || name == "Fac")
+                        && matches!(
+                            ty,
+                            "ShaderNodeValToRGB"
+                                | "ShaderNodeTexNoise"
+                                | "ShaderNodeTexChecker"
+                                | "ShaderNodeTexWave"
+                        )
                     {
                         "Fac"
                     } else {

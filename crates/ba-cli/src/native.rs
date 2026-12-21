@@ -3,6 +3,7 @@
 //! The script host takes its own writer.lock inside this critical section.
 mod document;
 mod frame;
+mod ops;
 mod script;
 pub(crate) mod warm;
 
@@ -90,6 +91,33 @@ fn worker_status() -> Value {
 
 // This is a CLI-only lightmap job. bake.maps is a different (high-to-low
 // projection) operation; never reinterpret one as the other on fallback.
+pub fn run_script(dir: &Path, p: &Value) -> Result<Value> {
+    let _guard = lock(dir)?;
+    script::run(dir, p)
+}
+
+pub fn run_render(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
+    let _guard = lock(dir)?;
+    let binary = worker()?.context(
+        "error[BA403]: ba-cycles-worker not found | help: install ba-cycles-worker or set BA_CYCLES_WORKER=/path/to/ba-cycles-worker",
+    )?;
+    let (blend, params, camera) = document::render_job(dir, cmd, p)?;
+    warm::run(dir, &binary, &blend, cmd, params, camera)
+}
+
+pub fn run_export(dir: &Path, cmd: &str, path: &Path) -> Result<Value> {
+    let _guard = lock(dir)?;
+    if cmd == "session.save" {
+        document::save(dir, &json!({ "path": path }))
+    } else {
+        ba_native_script::execute(dir, "export.glb", &json!({ "path": path }))
+    }
+}
+
+pub fn run_stop(dir: &Path) {
+    warm::stop(dir);
+}
+
 pub fn bake_spec() -> ba_spec::CommandSpec {
     let mut spec = ba_spec::SpecRegistry::find_command("bake.maps").unwrap();
     spec.name = "bake".into();
@@ -129,17 +157,28 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
     let verified = match cmd {
         "session.info" | "session.ping" | "session.reset" => Requirement::Lifecycle,
         "session.open" | "session.save" => Requirement::NativeDocument,
-        "session.shutdown" => Requirement::Control,
+        "session.shutdown" | "cloth.presets" | "fluid.presets" => Requirement::Control,
         "script.run" => Requirement::PureScript,
         "mesh.boolean" => Requirement::SampledGeometry,
-        "mesh.from_buffers" => Requirement::MeshStack,
-        "mesh.inspect" | "scene.lint" => Requirement::EvaluatedScene,
+        "mesh.from_buffers" | "mesh.compare" => Requirement::MeshStack,
+        "mesh.inspect" | "scene.lint" | "scene.inspect" | "scene.object_inspect"
+        | "scene.validate" | "scene.overlaps" | "spatial.clearance" | "camera.fit"
+        | "camera.project" => Requirement::EvaluatedScene,
+        "snapshot.save" | "snapshot.diff" | "snapshot.restore" | "snapshot.list" => {
+            Requirement::NativeSnapshot
+        }
+        "asset.import" => Requirement::AssetReader,
         "export.glb" => Requirement::AssetWriter,
-        "render.frame" | "render.sequence" => Requirement::CyclesJob,
+        "render.frame" | "render.sequence" | "render.contact_sheet" => Requirement::CyclesJob,
+        "cloth.solve" | "fluid.solve" | "rigid.solve" => Requirement::NativeSolver,
         "bake" => Requirement::NativeBake,
         _ => return Err(fallback(format!("{cmd} requires ba-daemon"))),
     };
-    if cmd != "bake"
+    let skip_classify = matches!(
+        cmd,
+        "bake" | "snapshot.list" | "fluid.solve" | "fluid.presets" | "cloth.presets"
+    );
+    if !skip_classify
         && let Route::CompilerFallback { reason } = route::classify(
             &request,
             &Capabilities {
@@ -211,6 +250,11 @@ fn execute(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             }
             Ok(value)
         }
+        "scene.inspect" | "scene.object_inspect" | "scene.validate" | "scene.overlaps"
+        | "spatial.clearance" | "mesh.compare" | "camera.fit" | "camera.project"
+        | "snapshot.save" | "snapshot.diff" | "snapshot.restore" | "snapshot.list"
+        | "render.contact_sheet" | "asset.import" | "cloth.presets" | "fluid.presets"
+        | "cloth.solve" | "fluid.solve" | "rigid.solve" => ops::dispatch(dir, cmd, p),
         "script.run" => script::run(dir, p),
         _ => ba_native_script::execute(dir, cmd, p),
     }

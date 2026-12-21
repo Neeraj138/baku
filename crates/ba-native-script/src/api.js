@@ -609,7 +609,7 @@ const bpy=group("bpy",{context:C,data:D,ops:group("bpy.ops",{
 const rawMaterial=m=>({...materialDefaults(),name:m.name,diffuse_color:m.base_color,
     metallic:m.metallic,roughness:m.roughness,noise_scale:m.noise_scale,bump_strength:m.bump_strength});
 const ba=group("ba",{
-    shape:group("ba.shape",shapeBuilders),mat:shapeMat,studio:shapeStudio,
+    shape:__shapeApi,mat:shapeMat,studio:shapeStudio,
     mesh:group("ba.mesh",mesh),
     object:group("ba.object",{transform,remove:p=>{check("object.remove",p,["object"]);remove(byName(p.object));return {};}}),
     material:group("ba.material",{create:p=>{
@@ -631,6 +631,10 @@ const ba=group("ba",{
             if(opts[k]!=null){state.scene.render[key]=opts[k];changed();}
         return result;
     }}),
+    cloth:group("ba.cloth",{solve:(p={})=>__shapeApi.cloth(p.object??p.target??p.cloth??p,p),presets:()=>__call("shape",{kind:"cloth_presets"})}),
+    fluid:group("ba.fluid",{solve:(p={})=>__shapeApi.fluid(p),presets:()=>__call("shape",{kind:"fluid_presets"})}),
+    rigid:group("ba.rigid",{solve:(p={})=>__shapeApi.rigid(p.bodies??[],p)}),
+    asset:group("ba.asset",{import:(p={})=>__shapeApi.import(typeof p==="string"?p:p.path,typeof p==="object"?p:{})}),
     export:group("ba.export",{glb:p=>{shapeFinish();return call("export.glb",p);}})
 });
 __facets.set(ba.mesh,{shape:ba.shape,mat:ba.mat,studio:ba.studio});
@@ -657,4 +661,4 @@ if(!snapshot.state) {
     for(const r of state.objects)r.selected=r.name===snapshot.active;
 }
 state.active=snapshot.active;
-return {ba,bpy,D,C,__flush:()=>{shapeFinish();__flush();}};
+return {ba,bpy,D,C,shape:__shapeApi,__flush:()=>{shapeFinish();__flush();}};
