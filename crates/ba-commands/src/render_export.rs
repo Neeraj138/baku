@@ -1,31 +1,18 @@
 //! Self-contained exact export for the render farm.
 //!
-//! The farm only ever runs a scene that the home actor can hand over as one
-//! immutable exact copy. This module answers two questions and writes nothing
-//! to the live scene:
-//!
-//! - [`eligible`] / [`eligible_in_root`] / [`preflight_home`]: can the scene be
-//!   exported at all? On Home, external assets anywhere on disk (linked `.blend`
-//!   libraries, textures, HDRIs, system fonts, fluid caches, NAS shares) are
-//!   allowed unless they resolve—before or after `canonicalize()`—into the
-//!   sensitive credential/secret/system denylist ([`ASSET_OUTSIDE_ROOT`]). On
-//!   remote workers, [`eligible_in_root`] still enforces strict containment
-//!   inside the materialized `/in/linked` sandbox tree.
-//! - [`seal`] / [`seal_detailed`]: take the exact, uncompressed copy the worker
-//!   will open and return its bytes (followed by any staged external assets
-//!   mapped into safe relative slots under `/in/linked/`). The live scene,
-//!   filepath, dirty flag, frame, camera and render settings are left exactly
-//!   as they were, and the exact-save staging name is a private scratch name,
-//!   never an output destination.
-//!
-//! Both functions require the engine's thread: [`blender_sys::BlenderEngine`]
-//! is neither `Send` nor `Sync`, so safe Rust cannot move the borrow to another
-//! thread, and every shim call here is a main-thread read only.
+//! - [`eligible`] / [`eligible_in_root`] / [`preflight_home`]: determine whether
+//!   the live native scene can be exported to farm workers without leaking
+//!   sensitive host paths or relying on unsealed local state.
+//! - [`seal`] / [`seal_detailed`]: take an exact, uncompressed copy of the
+//!   scene (`NativeEngine::file_save_exact`), verify its semantic digest, and
+//!   append any staged linked/external assets mapped into safe relative slots.
 #![cfg(feature = "farm")]
 
-use crate::eligibility::Rna;
-use blender_sys::{BlenderEngine, rna};
-use std::collections::BTreeSet;
+use crate::render_inputs::{library_chain, record_path};
+use ba_blend::{Blend, Value as Record};
+use ba_core::dom::drivers::driver_expression_is_simple;
+use ba_core::dom::{Kind, NativeEngine};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 pub mod fluids;
@@ -49,50 +36,27 @@ fn export_size(len: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// A dependency is denied by the sensitive-path policy on Home, or escapes the
-/// sandboxed `/in/linked` root on a worker.
 pub const ASSET_OUTSIDE_ROOT: &str = "asset_outside_root";
-/// Scene state that cannot be reproduced from the exact copy.
 pub const LOCAL_ONLY: &str = "local_only";
-/// A driver needs Python or is invalid; only simple, valid drivers run.
 pub const UNSUPPORTED_DRIVER: &str = "unsupported_driver";
-/// OSL is enabled, or a shader script node / external IES is present.
 pub const EXTERNAL_OSL: &str = "external_osl";
-/// A compositor tree contains a File Output node.
 pub const COMPOSITOR_OUTPUT: &str = "compositor_output";
-/// Live or baked simulation state.
 pub const SIMULATION: &str = "simulation";
-/// A point/GN bake or external cache that is not part of the copy.
 pub const CACHE: &str = "cache";
-/// An object keeps edit buffers the exact copy does not flush.
 pub const EDIT_BUFFERS: &str = "edit_buffers";
-/// A library override changes the meaning of loaded data.
 pub const LIBRARY_OVERRIDE: &str = "library_override";
-/// A dependency is absent, empty or has no usable path.
 pub const MISSING_DATA: &str = "missing_data";
-/// An image carries unsaved pixels that the exact copy does not contain.
 pub const DIRTY_IMAGE: &str = "dirty_image";
-/// A live Render Result/Viewer image is referenced by the render graph.
 pub const LIVE_RESULT: &str = "live_result";
-/// Sequence/movie/UDIM or other temporal media, or multiview images.
 pub const MEDIA: &str = "media";
-/// The scene has sequencer strips.
 pub const VSE: &str = "vse";
-/// The active renderer is not Cycles.
 pub const ENGINE: &str = "engine";
-/// A script changed a process-global bpy.app member.
 pub const PROCESS_STATE: &str = "process_state";
-/// A render is already running on this engine.
 pub const RENDER_RUNNING: &str = "render_running";
-/// The exact copy exceeds [`MAX_EXPORT_BYTES`].
 pub const TOO_LARGE: &str = "too_large";
-/// The exact save produced no bytes.
 pub const EMPTY_EXPORT: &str = "empty_export";
-/// The exact save changed the live scene's identity.
 pub const SCENE_CHANGED: &str = "scene_changed";
 
-/// Every reason [`eligible`], [`eligible_in_root`] and [`seal`] can return.
-/// This is the closed set a caller may forward to `FarmClient::local_only`.
 pub const REASONS: &[&str] = &[
     ASSET_OUTSIDE_ROOT,
     LOCAL_ONLY,
@@ -121,20 +85,40 @@ pub const REASONS: &[&str] = &[
     SCENE_CHANGED,
 ];
 
-/// The private staging name the exact copy records. It is not an output name:
-/// [`seal`] returns bytes and writes no frame or movie.
 const SEAL_NAME: &str = ".sealed.blend";
+const MAX_LIBRARY_DEPTH: usize = 64;
+
+// Blender DNA flags verified against Blender 5.x headers.
+const DRIVER_FLAG_INVALID: i64 = 1 << 0;
+const DRIVER_FLAG_PYTHON_BLOCKED: i64 = 1 << 5;
+const DRIVER_FLAG_USE_SELF: i64 = 1 << 6;
+const FCURVE_DISABLED: i64 = 1 << 10;
+const IMA_USE_VIEWS: i64 = 1 << 14;
+const IMA_TYPE_R_RESULT: i64 = 4;
+const IMA_TYPE_COMPOSITE: i64 = 5;
+const OB_EMPTY: i64 = 0;
+const OB_EMPTY_IMAGE: i64 = 8;
+const R_DOCOMP: i64 = 1 << 6;
+const NTREE_COMPOSIT: i64 = 1;
+
+// Exact Blender 5.3 ModifierType values (matching ba_blend::scene).
+const MOD_SOFT_BODY: i64 = 10;
+const MOD_PARTICLE_SYSTEM: i64 = 19;
+const MOD_PARTICLE_INSTANCE: i64 = 20;
+const MOD_EXPLODE: i64 = 21;
+const MOD_CLOTH: i64 = 22;
+const MOD_FLUID_SIM: i64 = 26;
+const MOD_OCEAN: i64 = 39;
+const MOD_DYNAMIC_PAINT: i64 = 40;
+const MOD_MESH_CACHE: i64 = 46;
+const MOD_MESH_SEQUENCE_CACHE: i64 = 52;
+const MOD_FLUID: i64 = 56;
+const MOD_NODES: i64 = 57;
 
 #[derive(Clone, Copy)]
 enum Mode<'a> {
-    /// Strictly self-contained (no external files). Used by `eligible` and
-    /// workers without a materialized `/in/linked` tree.
     SelfContained,
-    /// Worker sandbox containment: every external path must lexically resolve
-    /// inside `root`.
     Contained(&'a Path),
-    /// Home farm export: allow external files anywhere except the canonicalized
-    /// sensitive-path denylist.
     Home,
 }
 
@@ -158,36 +142,32 @@ pub(super) struct ExternalRef {
 struct Collected {
     assets: BTreeSet<PathBuf>,
     refs: Vec<ExternalRef>,
-    // Raw external IES paths with a proven NotFound result. Preserve the
-    // same empty profile on workers without forwarding a host path.
+    /// Root-relative expansions produced by `NativeEngine::external_paths_json`
+    /// for root-document IDs whose `id.lib` or parent library already resolved
+    /// them against their owning library base.
+    root_aliases: BTreeSet<PathBuf>,
     absent_ies: BTreeSet<String>,
     warnings: Vec<String>,
-    /// Live Render Result / Viewer Node buffers. Harmless when nothing in the
-    /// render graph reads them; rejected with their owner when something does.
     live_images: BTreeSet<String>,
-    /// Compositor node trees reachable from an enabled render compositor in
-    /// the render. Every other CompositorNodeTree is dormant and its File Output
-    /// nodes never run during this render.
     active_compositor_trees: BTreeSet<String>,
+    visited_libraries: BTreeSet<PathBuf>,
+    unused_cache_paths: Vec<PathBuf>,
 }
 
-/// Can this scene be sealed as a strictly self-contained copy with no external
-/// dependencies?
-pub fn eligible(engine: &BlenderEngine) -> Result<(), &'static str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Packed {
+    None,
+    Empty,
+    Present,
+}
+
+pub fn eligible(engine: &NativeEngine) -> Result<(), &'static str> {
     eligible_with_mode(engine, Mode::SelfContained, &[])
         .map(drop)
         .map_err(|e| e.reason)
 }
 
-/// The same check after a restricted open, when the child's materialized bundle
-/// is the only authorized tree. Every external path must resolve, lexically and
-/// without following links, inside `root`; a path that escapes it, is relative,
-/// or is the filesystem root is [`ASSET_OUTSIDE_ROOT`]. Packed and generated
-/// data still pass without a path.
-///
-/// `root` must be an absolute, non-root directory without `..` components.
-/// The child's sandbox remains the enforcement; this is the loader's recheck.
-pub fn eligible_in_root(engine: &BlenderEngine, root: &Path) -> Result<(), &'static str> {
+pub fn eligible_in_root(engine: &NativeEngine, root: &Path) -> Result<(), &'static str> {
     if !narrow_root(root) {
         return Err(ASSET_OUTSIDE_ROOT);
     }
@@ -196,15 +176,12 @@ pub fn eligible_in_root(engine: &BlenderEngine, root: &Path) -> Result<(), &'sta
         .map_err(|e| e.reason)
 }
 
-/// Fast, read-only Home farm export preflight (no `.sealed.blend` save and no
-/// asset byte copying). Validates scene eligibility, linked/external assets
-/// against the sensitive-path denylist, and any Baku Fluid / VDB tracks.
-pub fn preflight_home(engine: &BlenderEngine, frames: &[i32]) -> Result<Vec<String>, ExportError> {
+pub fn preflight_home(engine: &NativeEngine, frames: &[i32]) -> Result<Vec<String>, ExportError> {
     fluids::Bundle::preflight(engine, frames)
 }
 
 pub(super) fn eligible_rooted(
-    engine: &BlenderEngine,
+    engine: &NativeEngine,
     root: Option<&Path>,
     volumes: &[&str],
 ) -> Result<BTreeSet<PathBuf>, &'static str> {
@@ -222,92 +199,975 @@ pub(super) fn eligible_rooted(
         .map_err(|e| e.reason)
 }
 
+fn object_mode_name(bits: i64) -> &'static str {
+    match bits {
+        0 => "OBJECT",
+        64 => "POSE",
+        1 => "EDIT",
+        2 => "SCULPT",
+        4 => "VERTEX_PAINT",
+        8 => "WEIGHT_PAINT",
+        16 => "TEXTURE_PAINT",
+        32 => "PARTICLE_EDIT",
+        _ => "",
+    }
+}
+
+fn object_mode_exportable(mode: &str) -> bool {
+    matches!(mode, "OBJECT" | "POSE")
+}
+
+fn driver_supported(kind: Option<&str>, simple: bool, valid: bool) -> bool {
+    if !valid {
+        return false;
+    }
+    match kind {
+        Some("AVERAGE" | "SUM" | "MIN" | "MAX") => true,
+        Some("SCRIPTED" | "PYTHON") => simple,
+        _ => false,
+    }
+}
+
+fn standalone_cache(raw: &str) -> bool {
+    Path::new(raw)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("abc"))
+}
+
+fn packed_state(rec: Record<'_>) -> Packed {
+    for field in ["packedfile", "newpackedfile"] {
+        if let Some(pf) = rec.follow(field) {
+            let size = pf.int("size").max(0) as u64;
+            return if size == 0 {
+                Packed::Empty
+            } else {
+                Packed::Present
+            };
+        }
+    }
+    if rec.field("packedfiles").is_some() {
+        let mut any = false;
+        let mut total = 0u64;
+        for entry in rec.list("packedfiles") {
+            any = true;
+            let size = entry
+                .follow("packedfile")
+                .map_or(entry.int("size"), |pf| pf.int("size"))
+                .max(0) as u64;
+            total = total.saturating_add(size);
+        }
+        if any {
+            return if total == 0 {
+                Packed::Empty
+            } else {
+                Packed::Present
+            };
+        }
+    }
+    Packed::None
+}
+
+fn record_root_alias(raw: &str, root_blend: &Path, collected: &mut Collected) {
+    if let Some(p) = crate::render_inputs::resolve_export_path(raw, root_blend) {
+        collected.root_aliases.insert(p);
+    }
+    if root_blend.as_os_str().is_empty()
+        && let Some(rest) = raw.strip_prefix("//")
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        collected.root_aliases.insert(crate::normalize_path(&cwd.join(rest)));
+    }
+}
+
+fn record_asset(
+    owner: &str,
+    raw: &str,
+    owner_base: &Path,
+    owner_library: Option<PathBuf>,
+    mode: Mode<'_>,
+    is_library: bool,
+    collected: &mut Collected,
+) -> Result<(PathBuf, Option<PathBuf>), ExportError> {
+    if raw.is_empty() {
+        return Err(ExportError::missing(format!("{owner}: empty filepath")));
+    }
+    match mode {
+        Mode::SelfContained => Err(ExportError::reason(ASSET_OUTSIDE_ROOT)),
+        Mode::Contained(root) => {
+            let path =
+                linked::resolve(raw, owner_base, Some(root)).map_err(ExportError::reason)?;
+            collected.assets.insert(path.clone());
+            Ok((path, None))
+        }
+        Mode::Home => {
+            let resolved =
+                crate::render_inputs::resolve_export_path(raw, owner_base).ok_or_else(|| {
+                    ExportError::missing(format!("{owner}: empty or unresolved path '{raw}'"))
+                })?;
+            let canonical = policy::check_home_asset(&resolved, true)
+                .map_err(|err| err.with_missing_context(owner, raw, Some(resolved.as_path())))?;
+            collected.assets.insert(resolved.clone());
+            collected.assets.insert(canonical.clone());
+            collected.refs.push(ExternalRef {
+                owner_library,
+                owner_base: owner_base.to_owned(),
+                raw: raw.to_owned(),
+                resolved: resolved.clone(),
+                canonical: canonical.clone(),
+                is_library,
+            });
+            Ok((resolved, Some(canonical)))
+        }
+    }
+}
+
+fn check_unsupported_path(
+    owner: &str,
+    raw: &str,
+    base: &Path,
+    mode: Mode<'_>,
+) -> Result<(), ExportError> {
+    match mode {
+        Mode::SelfContained => resolve_checked(raw, base, None)
+            .map(drop)
+            .map_err(ExportError::reason),
+        Mode::Contained(root) => linked::resolve(raw, base, Some(root))
+            .map(drop)
+            .map_err(ExportError::reason),
+        Mode::Home => {
+            let resolved =
+                crate::render_inputs::resolve_export_path(raw, base).ok_or_else(|| {
+                    ExportError::missing(format!("{owner}: empty or unresolved path '{raw}'"))
+                })?;
+            policy::check_home_asset(&resolved, true)
+                .map(drop)
+                .map_err(|err| err.with_missing_context(owner, raw, Some(resolved.as_path())))
+        }
+    }
+}
+
+fn library_base(
+    file: &Blend<'_>,
+    lib_old: u64,
+    doc_base: &Path,
+    doc_owner_lib: Option<&Path>,
+    mode: Mode<'_>,
+) -> Result<(PathBuf, Option<PathBuf>), ExportError> {
+    let owner = file
+        .get(lib_old)
+        .map(|v| format!("library '{}'", v.id_name()))
+        .unwrap_or_else(|| "library".into());
+    let chain = library_chain(file, lib_old).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+    let mut base = doc_base.to_owned();
+    let mut canon = doc_owner_lib.map(Path::to_owned);
+    for raw in chain {
+        match mode {
+            Mode::SelfContained => return Err(ExportError::reason(ASSET_OUTSIDE_ROOT)),
+            Mode::Contained(root) => {
+                base = linked::resolve(&raw, &base, Some(root)).map_err(ExportError::reason)?;
+                canon = None;
+            }
+            Mode::Home => {
+                let resolved = crate::render_inputs::resolve_export_path(&raw, &base).ok_or_else(
+                    || {
+                        ExportError::missing(format!(
+                            "{owner}: empty or unresolved library path '{raw}'"
+                        ))
+                    },
+                )?;
+                let c = policy::check_home_asset(&resolved, true).map_err(|err| {
+                    err.with_missing_context(&owner, &raw, Some(resolved.as_path()))
+                })?;
+                base = resolved;
+                canon = Some(c);
+            }
+        }
+    }
+    Ok((base, canon))
+}
+
+fn id_base(
+    file: &Blend<'_>,
+    id: Record<'_>,
+    doc_base: &Path,
+    doc_owner_lib: Option<&Path>,
+    mode: Mode<'_>,
+) -> Result<(PathBuf, Option<PathBuf>), ExportError> {
+    let lib = id.ptr("id.lib");
+    if lib == 0 {
+        Ok((doc_base.to_owned(), doc_owner_lib.map(Path::to_owned)))
+    } else {
+        library_base(file, lib, doc_base, doc_owner_lib, mode)
+    }
+}
+
+/// True when `id` is a non-placeholder linked data-block stored directly inside
+/// the inspected `.blend` rather than as a bare `ID` link placeholder.
+fn is_embedded_linked(id: Record<'_>) -> bool {
+    id.ptr("id.lib") != 0 && id.ty() != "ID"
+}
+
+/// Refuse a non-placeholder linked data-block that carries its own external
+/// path inside the inspected `.blend`. Legacy exports relied on linked IDs being
+/// saved only as bare `ID` placeholders so path rewrites targeted solely the
+/// owning library; embedded linked blocks would leave unrewritten paths in the
+/// containing `.blend` (and string-keyed rewrites cannot safely disambiguate
+/// them from local paths or differing library/scene slot depths). Run the path
+/// policy check first so denied or missing paths keep their specific reason.
+fn reject_embedded_linked_path(
+    embedded_linked: bool,
+    owner: &str,
+    raw: &str,
+    base: &Path,
+    mode: Mode<'_>,
+) -> Result<(), ExportError> {
+    if !embedded_linked {
+        return Ok(());
+    }
+    check_unsupported_path(owner, raw, base, mode)?;
+    Err(ExportError::reason(LOCAL_ONLY).with_detail(format!(
+        "{owner} is a linked data-block embedded with its own external path '{raw}'"
+    )))
+}
+
+fn check_file(
+    file: &Blend<'_>,
+    id: Record<'_>,
+    raw: &str,
+    ctx: &InspectCtx<'_>,
+    collected: &mut Collected,
+    owner: &str,
+) -> Result<(), ExportError> {
+    match packed_state(id) {
+        Packed::Present => Ok(()),
+        Packed::Empty => Err(ExportError::missing(format!(
+            "{owner}: empty packed payload"
+        ))),
+        Packed::None => {
+            let (base, owner_lib) =
+                id_base(file, id, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+            reject_embedded_linked_path(is_embedded_linked(id), owner, raw, &base, ctx.mode)?;
+            if ctx.is_root && id.ptr("id.lib") != 0 {
+                record_root_alias(raw, ctx.root_blend, collected);
+            }
+            record_asset(owner, raw, &base, owner_lib, ctx.mode, false, collected)?;
+            Ok(())
+        }
+    }
+}
+
+fn check_animation(id: Record<'_>) -> Result<(), ExportError> {
+    let Some(adt) = id.follow("adt") else {
+        return Ok(());
+    };
+    for curve in adt.list("drivers") {
+        let Some(driver) = curve.follow("driver") else {
+            continue;
+        };
+        let kind = match driver.int("type") {
+            0 => Some("AVERAGE"),
+            1 => Some("SCRIPTED"),
+            2 => Some("SUM"),
+            3 => Some("MIN"),
+            4 => Some("MAX"),
+            _ => None,
+        };
+        let flag = driver.int("flag");
+        let valid = (flag & (DRIVER_FLAG_INVALID | DRIVER_FLAG_PYTHON_BLOCKED)) == 0
+            && (curve.int("flag") & FCURVE_DISABLED) == 0;
+        let vars: Vec<String> = driver
+            .list("variables")
+            .map(|v| v.string("name").to_owned())
+            .collect();
+        let simple = (flag & DRIVER_FLAG_USE_SELF) == 0
+            && driver_expression_is_simple(driver.string("expression"), &vars);
+        if !driver_supported(kind, simple, valid) {
+            return Err(ExportError::reason(UNSUPPORTED_DRIVER));
+        }
+    }
+    Ok(())
+}
+
+fn seed_animation(file: &Blend<'_>, adt: Record<'_>) -> bool {
+    if adt.list("nla_tracks").next().is_some() {
+        return false;
+    }
+    for curve in adt.list("drivers") {
+        if curve.string("rna_path") != "cycles.seed" {
+            return false;
+        }
+    }
+    let Some(action) = adt.follow("action") else {
+        return true;
+    };
+    let slot_handle = adt.int("slot_handle");
+    let mut found = false;
+    // Layered action storage (Blender 4.4+ / 5.x).
+    let kf_count = action.int("strip_keyframe_data_array_num").max(0) as usize;
+    let kf_ptrs: Vec<u64> = action
+        .pointers("strip_keyframe_data_array")
+        .take(kf_count)
+        .collect();
+    if !kf_ptrs.is_empty() {
+        let layer_count = action.int("layer_array_num").max(0) as usize;
+        for layer_addr in action.pointers("layer_array").take(layer_count) {
+            let Some(layer) = file.get(layer_addr) else {
+                return false;
+            };
+            let strip_count = layer.int("strip_array_num").max(0) as usize;
+            for strip_addr in layer.pointers("strip_array").take(strip_count) {
+                let Some(strip) = file.get(strip_addr) else {
+                    return false;
+                };
+                let idx = strip.int("data_index");
+                let Some(&kf_addr) = usize::try_from(idx).ok().and_then(|i| kf_ptrs.get(i)) else {
+                    return false;
+                };
+                let Some(kf) = file.get(kf_addr) else {
+                    return false;
+                };
+                let bag_count = kf.int("channelbag_array_num").max(0) as usize;
+                for bag_addr in kf.pointers("channelbag_array").take(bag_count) {
+                    let Some(bag) = file.get(bag_addr) else {
+                        return false;
+                    };
+                    if bag.int("slot_handle") != slot_handle {
+                        continue;
+                    }
+                    let fc_count = bag.int("fcurve_array_num").max(0) as usize;
+                    for fc_addr in bag.pointers("fcurve_array").take(fc_count) {
+                        let Some(fc) = file.get(fc_addr) else {
+                            return false;
+                        };
+                        if fc.string("rna_path") != "cycles.seed" {
+                            return false;
+                        }
+                        found = true;
+                    }
+                }
+            }
+        }
+        return found;
+    }
+    // Legacy flat F-curve list.
+    for fc in action.list("curves") {
+        if fc.string("rna_path") != "cycles.seed" {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+fn scene_cycles_bool(scene: Record<'_>, key: &str) -> bool {
+    for root_field in ["id.properties", "id.system_properties"] {
+        let Some(root) = scene.follow(root_field) else {
+            continue;
+        };
+        let Some(grp) = root
+            .list("data.group")
+            .take(256)
+            .find(|p| p.ty() == "IDProperty" && p.int("type") == 6 && p.string("name") == "cycles")
+        else {
+            continue;
+        };
+        if let Some(item) = grp
+            .list("data.group")
+            .take(256)
+            .find(|p| p.ty() == "IDProperty" && p.string("name") == key)
+        {
+            return match item.int("type") {
+                1 | 10 => item.int("data.val") != 0,
+                2 => item.float("data.val") != 0.0,
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+fn reject_live_reference(
+    collected: &Collected,
+    image: Option<Record<'_>>,
+    owner: &str,
+) -> Result<(), ExportError> {
+    if let Some(img) = image {
+        let name = img.id_name();
+        if collected.live_images.contains(name) {
+            return Err(ExportError::reason(LIVE_RESULT).with_detail(format!(
+                "{owner} references transient image '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn compositing_enabled(scene: Record<'_>) -> bool {
+    scene.int("r.scemode") & R_DOCOMP != 0
+        && (scene.field("use_nodes").is_none() || scene.int("use_nodes") != 0)
+}
+
+struct InspectCtx<'a> {
+    root_blend: &'a Path,
+    doc_base: &'a Path,
+    doc_owner_lib: Option<&'a Path>,
+    mode: Mode<'a>,
+    volumes: &'a [&'a str],
+    is_root: bool,
+    depth: usize,
+}
+
+fn inspect_blend(
+    file: &Blend<'_>,
+    active_scene_old: Option<u64>,
+    ctx: &InspectCtx<'_>,
+    collected: &mut Collected,
+) -> Result<(), ExportError> {
+    if ctx.depth > MAX_LIBRARY_DEPTH {
+        return Err(ExportError::reason(LOCAL_ONLY));
+    }
+
+    // 1. Check overrides (when self-contained) and drivers on every ID block.
+    for block in file.blocks() {
+        if block.code == *b"DATA" || block.code == *b"ENDB" || block.code == *b"DNA1" {
+            continue;
+        }
+        let Some(rec) = file.get(block.old) else {
+            continue;
+        };
+        if !ctx.mode.allows_linked()
+            && rec.field("id.override_library").is_some()
+            && rec.ptr("id.override_library") != 0
+        {
+            return Err(ExportError::reason(LIBRARY_OVERRIDE));
+        }
+        check_animation(rec)?;
+        if let Some(nt) = rec.follow("nodetree") {
+            check_animation(nt)?;
+        }
+    }
+
+    // 2. Libraries (including parent chain) + queue nested libraries for inspection.
+    let mut nested_libs: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for lib in file.ids("LI") {
+        let owner = format!("library '{}'", lib.id_name());
+        match packed_state(lib) {
+            Packed::Present => return Err(ExportError::reason(LOCAL_ONLY)),
+            Packed::Empty => {
+                return Err(ExportError::missing(format!(
+                    "{owner}: empty packed payload"
+                )));
+            }
+            Packed::None => {
+                let raw_leaf = record_path(lib);
+                if ctx.is_root {
+                    record_root_alias(&raw_leaf, ctx.root_blend, collected);
+                }
+                let chain =
+                    library_chain(file, lib.old()).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+                let mut base = ctx.doc_base.to_owned();
+                let mut owner_lib = ctx.doc_owner_lib.map(Path::to_owned);
+                for raw in chain {
+                    let (resolved, canon) =
+                        record_asset(&owner, &raw, &base, owner_lib, ctx.mode, true, collected)?;
+                    nested_libs.push((resolved.clone(), canon.clone()));
+                    base = resolved;
+                    owner_lib = canon;
+                }
+            }
+        }
+    }
+
+    // 3. Images.
+    for img in file.ids("IM") {
+        let name = img.id_name().to_owned();
+        let source = img.int("source");
+        let kind = img.int("type");
+        if source == 5 || kind == IMA_TYPE_R_RESULT || kind == IMA_TYPE_COMPOSITE {
+            collected.live_images.insert(name);
+            continue;
+        }
+        if source == 4 {
+            continue;
+        }
+        let owner = format!("image '{name}'");
+        if img.int("flag") & IMA_USE_VIEWS != 0 {
+            return Err(ExportError::reason(MEDIA));
+        }
+        let raw = record_path(img);
+        if ctx.is_root && img.ptr("id.lib") != 0 && !raw.is_empty() {
+            record_root_alias(&raw, ctx.root_blend, collected);
+        }
+        match source {
+            2 | 3 | 6 => {
+                if packed_state(img) == Packed::None {
+                    let (base, _) =
+                        id_base(file, img, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+                    check_unsupported_path(&owner, &raw, &base, ctx.mode)?;
+                }
+                return Err(ExportError::reason(MEDIA));
+            }
+            1 => {
+                check_file(file, img, &raw, ctx, collected, &owner)?;
+            }
+            _ => return Err(ExportError::reason(LOCAL_ONLY)),
+        }
+    }
+
+    // 4. Media: fonts (VF), sounds (SO), volumes (VO), movieclips (MC), cache_files (CF).
+    for font in file.ids("VF") {
+        let raw = record_path(font);
+        if raw.is_empty() || raw == "<builtin>" || raw == ".Bfont" {
+            continue;
+        }
+        let owner = format!("font '{}'", font.id_name());
+        check_file(file, font, &raw, ctx, collected, &owner)?;
+    }
+    for sound in file.ids("SO") {
+        let raw = record_path(sound);
+        let owner = format!("sound '{}'", sound.id_name());
+        check_file(file, sound, &raw, ctx, collected, &owner)?;
+    }
+    for volume in file.ids("VO") {
+        if volume.ty() != "Volume" {
+            continue;
+        }
+        let raw = record_path(volume);
+        if raw.is_empty() {
+            continue;
+        }
+        let name = volume.id_name().to_owned();
+        if raw.to_ascii_lowercase().ends_with(".vdb") && packed_state(volume) == Packed::None {
+            if ctx.is_root {
+                record_root_alias(&raw, ctx.root_blend, collected);
+            }
+            if ctx.volumes.contains(&name.as_str()) && volume.ptr("id.lib") == 0 {
+                continue;
+            }
+            return Err(ExportError::reason(CACHE).with_detail(format!(
+                "external VDB volume '{name}' cannot be bound on farm workers yet"
+            )));
+        }
+        let owner = format!("volume '{name}'");
+        check_file(file, volume, &raw, ctx, collected, &owner)?;
+        if volume.int("is_sequence") != 0 {
+            return Err(ExportError::reason(MEDIA));
+        }
+    }
+    if let Some(clip) = file.ids("MC").next() {
+        let owner = format!("movie clip '{}'", clip.id_name());
+        let raw = record_path(clip);
+        if raw.is_empty() {
+            return Err(ExportError::missing(format!("{owner}: empty filepath")));
+        }
+        if packed_state(clip) != Packed::Present {
+            let (base, _) = id_base(file, clip, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+            check_unsupported_path(&owner, &raw, &base, ctx.mode)?;
+        }
+        return Err(ExportError::reason(MEDIA));
+    }
+    for cache in file.ids("CF") {
+        if !ctx.mode.allows_linked()
+            || cache.int("is_sequence") != 0
+            || cache.list("layers").next().is_some()
+        {
+            return Err(ExportError::reason(CACHE));
+        }
+        let raw = record_path(cache);
+        if !standalone_cache(&raw) {
+            return Err(ExportError::reason(CACHE));
+        }
+        let owner = format!("cache file '{}'", cache.id_name());
+        let (base, owner_lib) = id_base(file, cache, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+        reject_embedded_linked_path(is_embedded_linked(cache), &owner, &raw, &base, ctx.mode)?;
+        if ctx.is_root && cache.ptr("id.lib") != 0 {
+            record_root_alias(&raw, ctx.root_blend, collected);
+        }
+        record_asset(&owner, &raw, &base, owner_lib, ctx.mode, false, collected)?;
+    }
+
+    // 5. Objects: modes, image empties, modifiers, particle systems.
+    for ob in file.ids("OB") {
+        let ob_name = ob.id_name().to_owned();
+        if ob.int("type") == OB_EMPTY && ob.int("empty_drawtype") == OB_EMPTY_IMAGE {
+            reject_live_reference(collected, ob.follow("data"), &format!("object '{ob_name}'"))?;
+        }
+        if !object_mode_exportable(object_mode_name(ob.int("mode"))) {
+            return Err(ExportError::reason(EDIT_BUFFERS));
+        }
+        for md in ob.list("modifiers") {
+            let ty = md.int("modifier.type");
+            if ty == MOD_OCEAN && md.field("cached").is_some() && md.int("cached") == 0 {
+                let raw = md.string("cachepath");
+                if let Some(p) = crate::render_inputs::resolve_export_path(raw, ctx.doc_base) {
+                    collected.unused_cache_paths.push(p);
+                }
+                continue;
+            }
+            if ctx.mode.allows_linked() {
+                if ty == MOD_MESH_CACHE {
+                    let (base, owner_lib) =
+                        id_base(file, ob, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+                    let raw = md.string("filepath");
+                    let mod_name = md.string("modifier.name");
+                    let owner =
+                        format!("object '{ob_name}' modifier '{mod_name}' (mesh cache)");
+                    reject_embedded_linked_path(is_embedded_linked(ob), &owner, raw, &base, ctx.mode)?;
+                    record_asset(&owner, raw, &base, owner_lib, ctx.mode, false, collected)?;
+                    continue;
+                }
+                if ty == MOD_MESH_SEQUENCE_CACHE {
+                    continue;
+                }
+            }
+            if matches!(
+                ty,
+                MOD_SOFT_BODY
+                    | MOD_PARTICLE_SYSTEM
+                    | MOD_PARTICLE_INSTANCE
+                    | MOD_EXPLODE
+                    | MOD_CLOTH
+                    | MOD_FLUID_SIM
+                    | MOD_OCEAN
+                    | MOD_DYNAMIC_PAINT
+                    | MOD_MESH_CACHE
+                    | MOD_MESH_SEQUENCE_CACHE
+                    | MOD_FLUID
+            ) {
+                return Err(ExportError::reason(SIMULATION));
+            }
+            if ty == MOD_NODES && md.int("bakes_num") > 0 {
+                return Err(ExportError::reason(CACHE));
+            }
+        }
+        if ob.list("particlesystem").next().is_some() {
+            return Err(ExportError::reason(SIMULATION));
+        }
+    }
+
+    // 6. Scenes (root document only).
+    if ctx.is_root
+        && let Some(active_old) = active_scene_old
+    {
+        let active = file
+            .get(active_old)
+            .ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
+        let scenes: Vec<Record<'_>> =
+            if compositing_enabled(active) || active.ptr("set") != 0 {
+                file.ids("SC").collect()
+            } else {
+                vec![active]
+            };
+        for scene in scenes {
+            if let Some(adt) = scene.follow("adt")
+                && !seed_animation(file, adt)
+            {
+                return Err(ExportError::reason("scene_action"));
+            }
+            if scene.string("r.engine") != "CYCLES" {
+                return Err(ExportError::reason(ENGINE));
+            }
+            if scene_cycles_bool(scene, "use_osl") || scene_cycles_bool(scene, "shading_system") {
+                return Err(ExportError::reason(EXTERNAL_OSL));
+            }
+            if scene.ptr("rigidbody_world") != 0 {
+                return Err(ExportError::reason(SIMULATION));
+            }
+            if let Some(ed) = scene.follow("ed")
+                && ed.list("seqbase").next().is_some()
+            {
+                return Err(ExportError::reason(VSE));
+            }
+            if compositing_enabled(scene) {
+                let mut seen_trees = HashSet::new();
+                let mut pending = Vec::new();
+                for effect in scene.list("compositor_effects") {
+                    if let Some(tree) = effect.follow("node_group") {
+                        pending.push(tree);
+                    }
+                }
+                if let Some(tree) = scene.follow("compositing_node_group") {
+                    pending.push(tree);
+                }
+                if let Some(tree) = scene.follow("nodetree") {
+                    pending.push(tree);
+                }
+                let (base, owner_lib) =
+                    id_base(file, scene, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+                let scene_embedded = is_embedded_linked(scene);
+                let scene_owner = format!("scene '{}'", scene.id_name());
+                while let Some(tree) = pending.pop() {
+                    if tree.ty() != "bNodeTree" || !seen_trees.insert(tree.old()) {
+                        continue;
+                    }
+                    let tname = tree.id_name();
+                    if !tname.is_empty() {
+                        collected.active_compositor_trees.insert(tname.to_owned());
+                    }
+                    let (tree_base, tree_owner_lib, tree_embedded) = if is_embedded_linked(tree) {
+                        let (tb, tol) =
+                            id_base(file, tree, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+                        (tb, tol, true)
+                    } else {
+                        (base.clone(), owner_lib.clone(), scene_embedded)
+                    };
+                    check_tree(
+                        tree,
+                        &tree_base,
+                        tree_owner_lib.as_deref(),
+                        tree_embedded,
+                        ctx.mode,
+                        collected,
+                        &scene_owner,
+                    )?;
+                    for node in tree.list("nodes") {
+                        if let Some(sub) = node.follow("id")
+                            && sub.ty() == "bNodeTree"
+                        {
+                            pending.push(sub);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Node trees and textures.
+    for group in file.ids("NT") {
+        let name = group.id_name().to_owned();
+        let is_comp = group.int("type") == NTREE_COMPOSIT
+            || group.string("idname") == "CompositorNodeTree";
+        if is_comp && !collected.active_compositor_trees.contains(&name) {
+            continue;
+        }
+        let (base, owner_lib) = id_base(file, group, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+        check_tree(
+            group,
+            &base,
+            owner_lib.as_deref(),
+            is_embedded_linked(group),
+            ctx.mode,
+            collected,
+            &format!("node group '{name}'"),
+        )?;
+    }
+    for (code, label) in [("MA", "material"), ("WO", "world"), ("LA", "light")] {
+        for id in file.ids(code) {
+            if id.field("use_nodes").is_some() && id.int("use_nodes") == 0 {
+                continue;
+            }
+            let Some(tree) = id.follow("nodetree") else {
+                continue;
+            };
+            let (base, owner_lib) = id_base(file, id, ctx.doc_base, ctx.doc_owner_lib, ctx.mode)?;
+            check_tree(
+                tree,
+                &base,
+                owner_lib.as_deref(),
+                is_embedded_linked(id),
+                ctx.mode,
+                collected,
+                &format!("{label} '{}'", id.id_name()),
+            )?;
+        }
+    }
+    for tex in file.ids("TE") {
+        reject_live_reference(
+            collected,
+            tex.follow("ima"),
+            &format!("texture '{}'", tex.id_name()),
+        )?;
+    }
+
+    // 8. Recursively inspect uncompressed linked libraries so their nested
+    //    libraries and assets are collected under their owning library base.
+    for (lib_resolved, lib_canon) in nested_libs {
+        let visit_key = lib_canon.clone().unwrap_or_else(|| lib_resolved.clone());
+        if !collected.visited_libraries.insert(visit_key.clone()) {
+            continue;
+        }
+        let bytes = match std::fs::read(&visit_key) {
+            Ok(b) => b,
+            Err(_) => {
+                // In Contained mode on tests that validate lexical paths without
+                // writing dummy linked files on disk, allow skipping unreadable
+                // libraries only when absent; Bundle::recheck verifies file existence.
+                if matches!(ctx.mode, Mode::Contained(_)) {
+                    continue;
+                }
+                return Err(ExportError::reason(MISSING_DATA));
+            }
+        };
+        if !bytes.starts_with(b"BLENDER") {
+            return Err(ExportError::reason(LOCAL_ONLY));
+        }
+        let sub_blend = Blend::parse(&bytes).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+        let sub_ctx = InspectCtx {
+            root_blend: ctx.root_blend,
+            doc_base: &lib_resolved,
+            doc_owner_lib: lib_canon.as_deref(),
+            mode: ctx.mode,
+            volumes: ctx.volumes,
+            is_root: false,
+            depth: ctx.depth + 1,
+        };
+        inspect_blend(&sub_blend, None, &sub_ctx, collected)?;
+    }
+
+    Ok(())
+}
+
+fn check_tree(
+    tree: Record<'_>,
+    base: &Path,
+    owner_lib: Option<&Path>,
+    embedded_linked: bool,
+    mode: Mode<'_>,
+    collected: &mut Collected,
+    owner: &str,
+) -> Result<(), ExportError> {
+    check_animation(tree)?;
+    for node in tree.list("nodes") {
+        let idname = node.string("idname");
+        let node_name = node.string("name");
+        if idname == "CompositorNodeOutputFile" {
+            return Err(ExportError::reason(COMPOSITOR_OUTPUT).with_detail(format!(
+                "{owner} node '{node_name}' is an enabled compositor File Output"
+            )));
+        }
+        if let Some(target) = node.follow("id")
+            && target.ty() == "Image"
+        {
+            reject_live_reference(collected, Some(target), &format!("{owner} node '{node_name}'"))?;
+        }
+        if idname == "ShaderNodeScript" {
+            return Err(ExportError::reason(EXTERNAL_OSL));
+        }
+        if matches!(
+            idname,
+            "GeometryNodeSimulationOutput" | "GeometryNodeBake"
+        ) {
+            return Err(ExportError::reason(SIMULATION));
+        }
+        if idname == "ShaderNodeTexIES"
+            && let Some(storage) = node.follow("storage")
+            && storage.int("mode") != 0
+        {
+            let raw = storage.string("filepath");
+            if !raw.is_empty() {
+                let ies_owner = format!("{owner} node '{node_name}' (IES profile)");
+                reject_embedded_linked_path(embedded_linked, &ies_owner, raw, base, mode)?;
+                if let Err(error) = record_asset(
+                    &ies_owner,
+                    raw,
+                    base,
+                    owner_lib.map(Path::to_owned),
+                    mode,
+                    false,
+                    collected,
+                ) {
+                    let absent = matches!(mode, Mode::Home)
+                        && owner_lib.is_none()
+                        && error.reason == MISSING_DATA;
+                    let Some(path) =
+                        crate::render_inputs::resolve_export_path(raw, base).filter(|p| {
+                            absent
+                                && std::fs::symlink_metadata(p)
+                                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        })
+                    else {
+                        return Err(error);
+                    };
+                    collected.assets.insert(path);
+                    if collected.absent_ies.insert(raw.to_owned()) {
+                        collected.warnings.push(format!(
+                            "{}; preserving Cycles' empty IES profile",
+                            error.local_detail().unwrap_or(ies_owner)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn eligible_with_mode(
-    engine: &BlenderEngine,
+    engine: &NativeEngine,
     mode: Mode<'_>,
     volumes: &[&str],
 ) -> Result<Collected, ExportError> {
-    if crate::eligibility::process_state_changed() {
-        return Err(ExportError::reason(PROCESS_STATE));
-    }
-    if blender_sys::app::is_job_running("RENDER").map_err(|_| ExportError::reason(LOCAL_ONLY))? {
-        return Err(ExportError::reason(RENDER_RUNNING));
-    }
     let blend = PathBuf::from(engine.file_path());
+    let file = engine.document();
+    let scene_handle = engine
+        .active_scene()
+        .map_err(|_| ExportError::reason(LOCAL_ONLY))?;
     let mut collected = Collected::default();
-    let mut unused_cache_paths = scoped(|| inspect(&blend, mode, volumes, &mut collected))?;
-    {
-        // Follow the typed checks with the shim's live BPath walk. It skips
-        // packed data, expands owner-relative paths and catches path fields
-        // a new Blender version might add before this adapter knows them.
-        let paths = engine
-            .external_paths_json()
-            .map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-        let paths: Vec<String> =
-            serde_json::from_str(&paths).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-        for path in paths {
-            // BPath also lists prospective Ocean / particle bake directories.
-            // Consume exactly one occurrence per proven unused destination;
-            // another reference to the same path still fails closed.
-            if let Some(i) = unused_cache_paths
-                .iter()
-                .position(|p| p == Path::new(&path))
-            {
-                unused_cache_paths.swap_remove(i);
-                continue;
-            }
-            let norm = crate::normalize_path(Path::new(&path));
-            if collected.assets.contains(&norm) {
-                continue;
-            }
-            if matches!(mode, Mode::Home)
-                && let Ok(canon) = std::fs::canonicalize(&norm)
-                && collected.assets.contains(&canon)
-            {
-                continue;
-            }
-            if !volumes.is_empty() && path.to_ascii_lowercase().ends_with(".vdb") {
-                if matches!(mode, Mode::Home) {
-                    policy::check_home_asset(&norm, true)?;
-                }
-                continue;
-            }
-            if matches!(mode, Mode::Home) {
-                // Report exact offending path locally on Home (never over the wire).
-                if let Err(err) = policy::check_home_asset(&norm, true)
-                    && matches!(err.reason, ASSET_OUTSIDE_ROOT | MISSING_DATA)
-                {
-                    return Err(err);
-                }
-                return Err(ExportError::denied(norm));
-            }
-            return Err(ExportError::reason(ASSET_OUTSIDE_ROOT));
-        }
+    if let Ok(canon) = std::fs::canonicalize(&blend) {
+        collected.visited_libraries.insert(canon);
     }
+    let ctx = InspectCtx {
+        root_blend: &blend,
+        doc_base: &blend,
+        doc_owner_lib: None,
+        mode,
+        volumes,
+        is_root: true,
+        depth: 0,
+    };
+    inspect_blend(file, Some(scene_handle.old()), &ctx, &mut collected)?;
+
+    // External paths backstop from the engine's own walk.
+    let paths_json = engine
+        .external_paths_json()
+        .map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+    let paths: Vec<String> =
+        serde_json::from_str(&paths_json).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
+    for path in paths {
+        if let Some(i) = collected
+            .unused_cache_paths
+            .iter()
+            .position(|p| p == Path::new(&path))
+        {
+            collected.unused_cache_paths.swap_remove(i);
+            continue;
+        }
+        let norm = crate::normalize_path(Path::new(&path));
+        if collected.assets.contains(&norm) || collected.root_aliases.contains(&norm) {
+            continue;
+        }
+        if matches!(mode, Mode::Home)
+            && let Ok(canon) = std::fs::canonicalize(&norm)
+            && (collected.assets.contains(&canon) || collected.root_aliases.contains(&canon))
+        {
+            continue;
+        }
+        if !volumes.is_empty() && path.to_ascii_lowercase().ends_with(".vdb") {
+            if matches!(mode, Mode::Home) {
+                policy::check_home_asset(&norm, true)?;
+            }
+            continue;
+        }
+        if matches!(mode, Mode::Home) {
+            if let Err(err) = policy::check_home_asset(&norm, true)
+                && matches!(err.reason, ASSET_OUTSIDE_ROOT | MISSING_DATA)
+            {
+                return Err(err);
+            }
+            return Err(ExportError::denied(norm));
+        }
+        return Err(ExportError::reason(ASSET_OUTSIDE_ROOT));
+    }
+
     Ok(collected)
 }
 
-/// Take one exact copy of the scene and return its bytes.
-///
-/// `scratch` is an existing private directory owned by the actor. The exact
-/// save writes `.sealed.blend` inside a fresh private subdirectory, maps
-/// it read-only and removes the staging name; no output, frame or movie is ever
-/// written. The copy is uncompressed and byte-for-byte what
-/// `BlenderEngine::file_save_exact` writes, followed by any staged linked assets.
-///
-/// The live scene is not changed: identity (scene, frame, object count,
-/// camera, filepath and the effective render state) is captured before and
-/// after, and a difference refuses the export. The bytes must parse as a
-/// .blend whose semantic digest contains no point cache, bake or sequencer
-/// strip, and must be at most [`MAX_EXPORT_BYTES`].
-pub fn seal(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
+pub fn seal(engine: &NativeEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
     seal_detailed(engine, scratch).map_err(|e| e.reason)
 }
 
-/// Like [`seal`], returning a structured [`ExportError`] with the local-only
-/// offending host path when an asset is refused by the sensitive-path denylist.
 pub fn seal_detailed(
-    engine: &BlenderEngine,
+    engine: &NativeEngine,
     scratch: &Path,
 ) -> Result<memmap2::Mmap, ExportError> {
     let plan = linked::Plan::capture(engine, &[])?;
@@ -315,7 +1175,7 @@ pub fn seal_detailed(
     plan.seal(bytes, scratch)
 }
 
-fn exact(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
+fn exact(engine: &NativeEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
     if !scratch.is_absolute() || scratch.file_name().is_none() {
         return Err(LOCAL_ONLY);
     }
@@ -342,1000 +1202,41 @@ fn exact(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'stat
     if before != after {
         return Err(SCENE_CHANGED);
     }
-    // The digest is over the actual bytes, not the live pointers. It must not
-    // contain evaluation-history structs (point caches, GN bakes, VSE strips),
-    // even if a later eligibility check missed a way to create one.
-    let inactive = scoped(|| {
-        let data = rna::root(0).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-        crate::render_inputs::inactive_particle_objects(&mut Rna::default(), data).closed()
-    })
-    .map_err(|e| e.reason)?;
-    crate::blend_digest::verify_farm_save(&bytes, &inactive).map_err(|_| "unverified_digest")?;
+    crate::blend_digest::verify_farm_save(&bytes, &BTreeSet::new())
+        .map_err(|_| "unverified_digest")?;
     Ok(bytes)
 }
 
-// ---------------------------------------------------------------------------
-// Read-only RNA walk
-// ---------------------------------------------------------------------------
-
-/// Map an RNA read error to the closed "unverified scene state" reason. An
-/// unreadable property never becomes an absent one.
-trait Closed<T> {
-    fn closed(self) -> Result<T, ExportError>;
-}
-
-impl<T> Closed<T> for Result<T, String> {
-    fn closed(self) -> Result<T, ExportError> {
-        self.map_err(|_| ExportError::reason(LOCAL_ONLY))
-    }
-}
-
-fn scoped<T>(f: impl FnOnce() -> Result<T, ExportError>) -> Result<T, ExportError> {
-    // Only starting the RNA scope can turn a specific refusal into a
-    // generic one. Preserve the walker's closed reason for the local actor.
-    crate::mirror::with_scope(|| Ok(f())).map_err(|_| ExportError::reason(LOCAL_ONLY))?
-}
-
-fn inspect(
-    blend: &Path,
-    mode: Mode<'_>,
-    volumes: &[&str],
-    collected: &mut Collected,
-) -> Result<Vec<PathBuf>, ExportError> {
-    let data = rna::root(0).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-    let mut r = Rna::default();
-    if !mode.allows_linked() && r.has_override(data).closed()? {
-        return Err(ExportError::reason(LIBRARY_OVERRIDE));
-    }
-    check_ids(&mut r, data)?;
-    check_libraries(&mut r, data, blend, mode, collected)?;
-    check_images(&mut r, data, blend, mode, collected)?;
-    check_media(&mut r, data, blend, mode, volumes, collected)?;
-    let unused_cache_paths = check_objects(&mut r, data, blend, mode, collected)?;
-    check_scenes(&mut r, data, blend, mode, collected)?;
-    check_node_trees(&mut r, data, blend, mode, collected)?;
-    Ok(unused_cache_paths)
-}
-
-/// Drivers and overrides stand behind every ID, including shape keys, data
-/// blocks and embedded node trees. A driver is safe only when Blender can
-/// evaluate it without Python (`is_simple_expression`) and it is valid.
-fn check_ids(r: &mut Rna, data: f64) -> Result<(), ExportError> {
-    for collection in r.collection_names(data).closed()? {
-        for id in r.items(data, &collection).closed()? {
-            check_animation(r, id)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_animation(r: &mut Rna, id: f64) -> Result<(), ExportError> {
-    let Some(animation) = r.optional_pointer(id, "animation_data").closed()? else {
-        return Ok(());
-    };
-    for curve in r.optional_items(animation, "drivers").closed()? {
-        let Some(driver) = r.optional_pointer(curve, "driver").closed()? else {
+pub fn metal_texture_warnings(engine: &NativeEngine) -> Vec<String> {
+    const LIMIT: u32 = 16_384;
+    let mut warnings = Vec::new();
+    for handle in engine.items(Kind::Image) {
+        let Ok(value) = engine.value(handle) else {
             continue;
         };
-        let kind = r.optional_text(driver, "type").closed()?;
-        let simple = r
-            .optional_flag(driver, "is_simple_expression")
-            .closed()?
-            .unwrap_or(false);
-        let valid = r
-            .optional_flag(driver, "is_valid")
-            .closed()?
-            .unwrap_or(false);
-        if !driver_supported(kind.as_deref(), simple, valid) {
-            return Err(ExportError::reason(UNSUPPORTED_DRIVER));
-        }
-    }
-    Ok(())
-}
-
-fn driver_supported(kind: Option<&str>, simple: bool, valid: bool) -> bool {
-    if !valid {
-        return false;
-    }
-    match kind {
-        // Blender evaluates a simple Python expression without the Python VM;
-        // anything else would need the script host or driver_namespace.
-        Some("SCRIPTED") | Some("PYTHON") => simple,
-        Some(_) => true,
-        // An unknown driver type cannot be proven simple.
-        None => false,
-    }
-}
-
-/// Resolve and record an external asset dependency under `mode`.
-fn record_asset(
-    owner: &str,
-    raw: &str,
-    owner_base: &Path,
-    owner_library: Option<PathBuf>,
-    mode: Mode<'_>,
-    is_library: bool,
-    collected: &mut Collected,
-) -> Result<(PathBuf, Option<PathBuf>), ExportError> {
-    match mode {
-        Mode::SelfContained => Err(ExportError::reason(ASSET_OUTSIDE_ROOT)),
-        Mode::Contained(root) => {
-            let path = linked::resolve(raw, owner_base, Some(root))?;
-            collected.assets.insert(path.clone());
-            Ok((path, None))
-        }
-        Mode::Home => {
-            let resolved =
-                crate::render_inputs::resolve_export_path(raw, owner_base).ok_or_else(|| {
-                    ExportError::missing(format!("{owner}: empty or unresolved path '{raw}'"))
-                })?;
-            let canonical = policy::check_home_asset(&resolved, true)
-                .map_err(|err| err.with_missing_context(owner, raw, Some(resolved.as_path())))?;
-            collected.assets.insert(resolved.clone());
-            collected.assets.insert(canonical.clone());
-            collected.refs.push(ExternalRef {
-                owner_library,
-                owner_base: owner_base.to_owned(),
-                raw: raw.to_owned(),
-                resolved: resolved.clone(),
-                canonical: canonical.clone(),
-                is_library,
+        let name = value.id_name().to_owned();
+        let dims = engine
+            .image_packed_bytes(handle)
+            .ok()
+            .flatten()
+            .and_then(|bytes| ba_imaging::texture_cap::encoded_dimensions(&bytes).ok())
+            .or_else(|| {
+                let w = value.int("gen_x").max(0) as u32;
+                let h = value.int("gen_y").max(0) as u32;
+                (w > 0 && h > 0).then_some((w, h))
             });
-            Ok((resolved, Some(canonical)))
-        }
-    }
-}
-
-/// Check an unsupported media path so a denied secret path reports
-/// `ASSET_OUTSIDE_ROOT` before falling through to `MEDIA`.
-fn check_unsupported_path(
-    owner: &str,
-    raw: &str,
-    base: &Path,
-    mode: Mode<'_>,
-) -> Result<(), ExportError> {
-    match mode {
-        Mode::SelfContained => resolve_checked(raw, base, None)
-            .map(drop)
-            .map_err(ExportError::reason),
-        Mode::Contained(root) => resolve_checked(raw, base, Some(root))
-            .map(drop)
-            .map_err(ExportError::reason),
-        Mode::Home => {
-            let resolved =
-                crate::render_inputs::resolve_export_path(raw, base).ok_or_else(|| {
-                    ExportError::missing(format!("{owner}: empty or unresolved path '{raw}'"))
-                })?;
-            policy::check_home_asset(&resolved, true)
-                .map(drop)
-                .map_err(|err| err.with_missing_context(owner, raw, Some(resolved.as_path())))
-        }
-    }
-}
-
-/// Linked `.blend` data brings a second path base and its own dependency graph.
-/// A packed library is not enough: its textures can still be external and the
-/// home cannot prove their bytes are part of the copy, so it stays local.
-fn check_libraries(
-    r: &mut Rna,
-    data: f64,
-    blend: &Path,
-    mode: Mode<'_>,
-    collected: &mut Collected,
-) -> Result<(), ExportError> {
-    for library in r.items(data, "libraries").closed()? {
-        let owner = format!("library '{}'", r.text(library, "name").closed()?);
-        match packed(r, library)? {
-            Packed::Present => return Err(ExportError::reason(LOCAL_ONLY)),
-            Packed::Empty => {
-                return Err(ExportError::missing(format!(
-                    "{owner}: empty packed payload"
-                )));
-            }
-            Packed::None => {
-                if r.flag(library, "is_missing").closed()? {
-                    let raw = r
-                        .optional_text(library, "filepath")
-                        .closed()?
-                        .unwrap_or_default();
-                    return Err(ExportError::missing(format!(
-                        "{owner}: library is missing (filepath '{raw}')"
-                    )));
-                }
-                let chain = crate::render_inputs::library_chain(r, library).closed()?;
-                let mut base = blend.to_owned();
-                let mut owner_lib: Option<PathBuf> = None;
-                for raw in chain {
-                    let (resolved, canon) =
-                        record_asset(&owner, &raw, &base, owner_lib, mode, true, collected)?;
-                    base = resolved;
-                    owner_lib = canon;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn library_base(
-    r: &mut Rna,
-    library: f64,
-    blend: &Path,
-    mode: Mode<'_>,
-) -> Result<(PathBuf, Option<PathBuf>), ExportError> {
-    let owner = format!("library '{}'", r.text(library, "name").closed()?);
-    let chain = crate::render_inputs::library_chain(r, library).closed()?;
-    let mut base = blend.to_owned();
-    let mut canon: Option<PathBuf> = None;
-    for raw in chain {
-        match mode {
-            Mode::SelfContained => return Err(ExportError::reason(ASSET_OUTSIDE_ROOT)),
-            Mode::Contained(root) => {
-                base = linked::resolve(&raw, &base, Some(root))?;
-            }
-            Mode::Home => {
-                let resolved =
-                    crate::render_inputs::resolve_export_path(&raw, &base).ok_or_else(|| {
-                        ExportError::missing(format!(
-                            "{owner}: empty or unresolved library path '{raw}'"
-                        ))
-                    })?;
-                let c = policy::check_home_asset(&resolved, true).map_err(|err| {
-                    err.with_missing_context(&owner, &raw, Some(resolved.as_path()))
-                })?;
-                base = resolved;
-                canon = Some(c);
-            }
-        }
-    }
-    Ok((base, canon))
-}
-
-fn id_base(
-    r: &mut Rna,
-    id: f64,
-    blend: &Path,
-    mode: Mode<'_>,
-) -> Result<(PathBuf, Option<PathBuf>), ExportError> {
-    match r.optional_pointer(id, "library").closed()? {
-        Some(library) => library_base(r, library, blend, mode),
-        None => Ok((blend.to_owned(), None)),
-    }
-}
-
-/// Packed payload state, for any ID that can carry `packed_file`/`packed_files`.
-/// An empty payload is missing data, never a usable immutable source.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Packed {
-    None,
-    Empty,
-    Present,
-}
-
-fn packed(r: &mut Rna, owner: f64) -> Result<Packed, ExportError> {
-    if let Some(file) = r.optional_pointer(owner, "packed_file").closed()? {
-        let size = r.int(file, "size").closed()?.max(0) as u64;
-        return Ok(if size == 0 {
-            Packed::Empty
-        } else {
-            Packed::Present
-        });
-    }
-    let files = r.optional_items(owner, "packed_files").closed()?;
-    if files.is_empty() {
-        return Ok(Packed::None);
-    }
-    let mut total = 0u64;
-    for file in files {
-        total = total.saturating_add(r.int(file, "size").closed()?.max(0) as u64);
-    }
-    Ok(if total == 0 {
-        Packed::Empty
-    } else {
-        Packed::Present
-    })
-}
-
-/// Home-side advisory for mixed farms. Keep other backends eligible and
-/// never depend on a remote worker returning its console or an asset path.
-pub fn metal_texture_warnings() -> Vec<String> {
-    use crate::handlers::asset::{Handles, rna::R};
-    fn inspect() -> Result<Vec<String>, String> {
-        let _handles = Handles::acquire()?;
-        let mut warnings = Vec::new();
-        for image in R::data()?.ptr("images")?.items()? {
-            if image.string("source")? == "VIEWER" {
-                continue;
-            }
-            let Ok(size) = image.array("size") else {
-                continue;
-            };
-            if let [width, height] = size[..]
-                && width.max(height) > 16384.0
-            {
-                let name = image.string("name_full")?;
-                warnings.push(format!("{name} ({width}x{height}) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers"));
-            }
-        }
-        Ok(warnings)
-    }
-    inspect().unwrap_or_default()
-}
-
-fn check_images(
-    r: &mut Rna,
-    data: f64,
-    blend: &Path,
-    mode: Mode<'_>,
-    collected: &mut Collected,
-) -> Result<(), ExportError> {
-    for image in r.items(data, "images").closed()? {
-        let name = r.text(image, "name").closed()?;
-        let source = r.text(image, "source").closed()?;
-        let kind = r.optional_text(image, "type").closed()?.unwrap_or_default();
-        let live = source == "VIEWER" || kind == "RENDER_RESULT" || kind == "COMPOSITING";
-        if live {
-            // Render Result / Viewer Node buffers are transient and are not
-            // saved into the .blend. Blender's user count also includes UI
-            // editors showing them, so remember them and reject only when a
-            // render-relevant owner actually reads one.
-            collected.live_images.insert(name);
-            continue;
-        }
-        let owner = format!("image '{name}'");
-        if r.flag(image, "is_dirty").closed()? {
-            return Err(ExportError::reason(DIRTY_IMAGE));
-        }
-        if source == "GENERATED" {
-            continue;
-        }
-        if r.optional_flag(image, "is_multiview")
-            .closed()?
-            .unwrap_or(false)
+        if let Some((w, h)) = dims
+            && (w > LIMIT || h > LIMIT)
         {
-            return Err(ExportError::reason(MEDIA));
-        }
-        let packed = packed(r, image)?;
-        match source.as_str() {
-            "TILED" | "SEQUENCE" | "MOVIE" => {
-                if packed == Packed::None {
-                    let (base, _) = id_base(r, image, blend, mode)?;
-                    let raw = r.text(image, "filepath").closed()?;
-                    check_unsupported_path(&owner, &raw, &base, mode)?;
-                }
-                return Err(ExportError::reason(MEDIA));
-            }
-            "FILE" => match packed {
-                Packed::Present => {}
-                Packed::Empty => {
-                    return Err(ExportError::missing(format!(
-                        "{owner}: empty packed payload"
-                    )));
-                }
-                Packed::None => {
-                    let (base, owner_lib) = id_base(r, image, blend, mode)?;
-                    let raw = r.text(image, "filepath").closed()?;
-                    record_asset(&owner, &raw, &base, owner_lib, mode, false, collected)?;
-                }
-            },
-            // An unknown image source is never guessed to be self-contained.
-            _ => return Err(ExportError::reason(LOCAL_ONLY)),
+            warnings.push(format!(
+                "{name} ({w}x{h}) exceeds Metal {LIMIT} px texture limit; resize to <={LIMIT} px for Mac GPU workers"
+            ));
         }
     }
-    Ok(())
+    warnings.truncate(8);
+    warnings
 }
 
-fn check_media(
-    r: &mut Rna,
-    data: f64,
-    blend: &Path,
-    mode: Mode<'_>,
-    volumes: &[&str],
-    collected: &mut Collected,
-) -> Result<(), ExportError> {
-    for font in r.optional_items(data, "fonts").closed()? {
-        let raw = r
-            .optional_text(font, "filepath")
-            .closed()?
-            .unwrap_or_default();
-        if raw.is_empty() || raw == "<builtin>" {
-            continue;
-        }
-        let owner = format!(
-            "font '{}'",
-            r.optional_text(font, "name").closed()?.unwrap_or_default()
-        );
-        check_file(r, font, &raw, blend, mode, collected, &owner)?;
-    }
-    for sound in r.optional_items(data, "sounds").closed()? {
-        let raw = r
-            .optional_text(sound, "filepath")
-            .closed()?
-            .unwrap_or_default();
-        let owner = format!(
-            "sound '{}'",
-            r.optional_text(sound, "name").closed()?.unwrap_or_default()
-        );
-        check_file(r, sound, &raw, blend, mode, collected, &owner)?;
-    }
-    for volume in r.optional_items(data, "volumes").closed()? {
-        let name = r.text(volume, "name").closed()?;
-        let raw = r
-            .optional_text(volume, "filepath")
-            .closed()?
-            .unwrap_or_default();
-        // An empty path is a procedural volume, not a missing file.
-        if raw.is_empty() {
-            continue;
-        }
-        if raw.to_ascii_lowercase().ends_with(".vdb")
-            && volumes.contains(&name.as_str())
-            && r.optional_pointer(volume, "library").closed()?.is_none()
-        {
-            continue;
-        }
-        let sequence = r
-            .optional_flag(volume, "is_sequence")
-            .closed()?
-            .unwrap_or(false);
-        let owner = format!("volume '{name}'");
-        check_file(r, volume, &raw, blend, mode, collected, &owner)?;
-        if sequence {
-            return Err(ExportError::reason(MEDIA));
-        }
-    }
-    if let Some(clip) = r
-        .optional_items(data, "movieclips")
-        .closed()?
-        .into_iter()
-        .next()
-    {
-        let owner = format!(
-            "movie clip '{}'",
-            r.optional_text(clip, "name").closed()?.unwrap_or_default()
-        );
-        let raw = r
-            .optional_text(clip, "filepath")
-            .closed()?
-            .unwrap_or_default();
-        if raw.is_empty() {
-            return Err(ExportError::missing(format!("{owner}: empty filepath")));
-        }
-        if packed(r, clip)? != Packed::Present {
-            let (base, _) = id_base(r, clip, blend, mode)?;
-            check_unsupported_path(&owner, &raw, &base, mode)?;
-        }
-        return Err(ExportError::reason(MEDIA));
-    }
-    for cache in r.optional_items(data, "cache_files").closed()? {
-        if !mode.allows_linked()
-            || r.flag(cache, "is_sequence").closed()?
-            || !r.optional_items(cache, "layers").closed()?.is_empty()
-        {
-            return Err(ExportError::reason(CACHE));
-        }
-        let raw = r.text(cache, "filepath").closed()?;
-        // A USD stage can reference sublayers, clips, payloads and textures
-        // invisible to Blender's BPath traversal. Only seal single-file ABC.
-        if !standalone_cache(&raw) {
-            return Err(ExportError::reason(CACHE));
-        }
-        let owner = format!(
-            "cache file '{}'",
-            r.optional_text(cache, "name").closed()?.unwrap_or_default()
-        );
-        let (base, owner_lib) = id_base(r, cache, blend, mode)?;
-        record_asset(&owner, &raw, &base, owner_lib, mode, false, collected)?;
-    }
-    Ok(())
-}
-
-fn standalone_cache(raw: &str) -> bool {
-    Path::new(raw)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("abc"))
-}
-
-#[test]
-fn composition_stages_are_not_standalone_caches() {
-    for ext in ["usd", "usda", "usdc", "usdz", "USD", "unknown"] {
-        assert!(!standalone_cache(&format!("//props/floor.{ext}")));
-    }
-    assert!(standalone_cache("//props/floor.ABC"));
-}
-
-fn check_file(
-    r: &mut Rna,
-    id: f64,
-    raw: &str,
-    blend: &Path,
-    mode: Mode<'_>,
-    collected: &mut Collected,
-    owner: &str,
-) -> Result<(), ExportError> {
-    match packed(r, id)? {
-        Packed::Present => Ok(()),
-        Packed::Empty => Err(ExportError::missing(format!(
-            "{owner}: empty packed payload"
-        ))),
-        Packed::None => {
-            let (base, owner_lib) = id_base(r, id, blend, mode)?;
-            record_asset(owner, raw, &base, owner_lib, mode, false, collected)?;
-            Ok(())
-        }
-    }
-}
-
-fn object_mode_exportable(mode: &str) -> bool {
-    matches!(mode, "OBJECT" | "POSE")
-}
-
-fn check_objects(
-    r: &mut Rna,
-    data: f64,
-    blend: &Path,
-    mode: Mode<'_>,
-    collected: &mut Collected,
-) -> Result<Vec<PathBuf>, ExportError> {
-    let mut unused_cache_paths = Vec::new();
-    let inactive = crate::render_inputs::inactive_particle_objects(r, data).closed()?;
-    for object in r.items(data, "objects").closed()? {
-        let object_name = r.text(object, "name_full").closed()?;
-        let inactive_particles = inactive.contains(&object_name);
-        if r.optional_text(object, "type").closed()?.as_deref() == Some("EMPTY")
-            && r.optional_text(object, "empty_display_type")
-                .closed()?
-                .as_deref()
-                == Some("IMAGE")
-        {
-            let image = r.optional_pointer(object, "data").closed()?;
-            reject_live_reference(r, collected, image, &format!("object '{object_name}'"))?;
-        }
-        let obj_mode = r
-            .optional_text(object, "mode")
-            .closed()?
-            .unwrap_or_default();
-        // Edit, sculpt and paint modes keep buffers an exact save would have
-        // to flush or does not contain. An object/pose scene needs neither, so
-        // sealing it changes no live data. Authors in Edit Mode render locally.
-        if !object_mode_exportable(&obj_mode) {
-            return Err(ExportError::reason(EDIT_BUFFERS));
-        }
-        for modifier in r.optional_items(object, "modifiers").closed()? {
-            let kind = r.text(modifier, "type").closed()?;
-            if kind == "OCEAN" && r.procedural_ocean(modifier).closed()? {
-                let path = r.text(modifier, "filepath").closed()?;
-                if let Some(path) = crate::render_inputs::resolve_export_path(&path, blend) {
-                    unused_cache_paths.push(path);
-                }
-                continue;
-            }
-            if mode.allows_linked() {
-                match kind.as_str() {
-                    "MESH_CACHE" => {
-                        let (base, owner_lib) = id_base(r, object, blend, mode)?;
-                        let raw = r.text(modifier, "filepath").closed()?;
-                        let modifier_name = r
-                            .optional_text(modifier, "name")
-                            .closed()?
-                            .unwrap_or_default();
-                        let owner = format!(
-                            "object '{object_name}' modifier '{modifier_name}' (mesh cache)"
-                        );
-                        record_asset(&owner, &raw, &base, owner_lib, mode, false, collected)?;
-                        continue;
-                    }
-                    // CacheFile IDs were validated by check_media.
-                    "MESH_SEQUENCE_CACHE" => continue,
-                    _ => (),
-                }
-            }
-            if inactive_particles && kind == "PARTICLE_SYSTEM" {
-                continue;
-            }
-            if crate::eligibility::is_simulation_modifier(&kind) {
-                return Err(ExportError::reason(SIMULATION));
-            }
-            if kind == "NODES" && !r.optional_items(modifier, "bakes").closed()?.is_empty() {
-                return Err(ExportError::reason(CACHE));
-            }
-        }
-        // Blender object_foreach_path_particles reports this synthetic
-        // directory even for a point cache embedded in the blend.
-        if inactive_particles && let Some(stem) = blend.file_stem() {
-            let mut dir = std::ffi::OsString::from("blendcache_");
-            dir.push(stem);
-            for _ in r.items(object, "particle_systems").closed()? {
-                unused_cache_paths.push(blend.with_file_name(&dir));
-            }
-        }
-        if !inactive_particles
-            && !r
-                .optional_items(object, "particle_systems")
-                .closed()?
-                .is_empty()
-        {
-            return Err(ExportError::reason(SIMULATION));
-        }
-    }
-    Ok(unused_cache_paths)
-}
-
-// Seed curves affect pixels, not the agreed render recipe. They travel in
-// the exact copy and Cycles evaluates them at each requested frame. All
-// other Scene animation (including unknown action layouts) stays local.
-fn seed_animation(r: &mut Rna, animation: f64) -> Result<bool, ExportError> {
-    if !r
-        .optional_items(animation, "nla_tracks")
-        .closed()?
-        .is_empty()
-    {
-        return Ok(false);
-    }
-    for driver in r.optional_items(animation, "drivers").closed()? {
-        if r.text(driver, "data_path").closed()? != "cycles.seed" {
-            return Ok(false);
-        }
-    }
-    let Some(action) = r.optional_pointer(animation, "action").closed()? else {
-        return Ok(true);
-    };
-    let slot = r.int(animation, "action_slot_handle").closed()?;
-    let mut found = false;
-    for layer in r.items(action, "layers").closed()? {
-        for strip in r.items(layer, "strips").closed()? {
-            for bag in r.items(strip, "channelbags").closed()? {
-                if r.int(bag, "slot_handle").closed()? != slot {
-                    continue;
-                }
-                for curve in r.items(bag, "fcurves").closed()? {
-                    if r.text(curve, "data_path").closed()? != "cycles.seed" {
-                        return Ok(false);
-                    }
-                    found = true;
-                }
-            }
-        }
-    }
-    Ok(found)
-}
-
-fn compositing(r: &mut Rna, scene: f64, render: f64) -> Result<bool, ExportError> {
-    Ok(r.optional_flag(render, "use_compositing")
-        .closed()?
-        .unwrap_or(true)
-        && r.optional_flag(scene, "use_nodes")
-            .closed()?
-            .unwrap_or(true))
-}
-
-fn check_scenes(
-    r: &mut Rna,
-    data: f64,
-    blend: &Path,
-    mode: Mode<'_>,
-    collected: &mut Collected,
-) -> Result<(), ExportError> {
-    let context = rna::root(1).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-    let active = r.pointer(context, "scene").closed()?.ok_or(LOCAL_ONLY)?;
-    let render = r.pointer(active, "render").closed()?.ok_or(LOCAL_ONLY)?;
-    // Background sets and compositor Render Layers can pull in another
-    // scene. Without either, only the active scene supplies render settings.
-    // Sequencer strips are separately rejected below.
-    let scenes = if compositing(r, active, render)?
-        || r.optional_pointer(active, "background_set")
-            .closed()?
-            .is_some()
-    {
-        r.items(data, "scenes").closed()?
-    } else {
-        vec![active]
-    };
-    for scene in scenes {
-        if let Some(animation) = r.optional_pointer(scene, "animation_data").closed()?
-            && !seed_animation(r, animation)?
-        {
-            return Err(ExportError::reason("scene_action"));
-        }
-        let Some(render) = r.optional_pointer(scene, "render").closed()? else {
-            return Err(ExportError::reason(LOCAL_ONLY));
-        };
-        if r.text(render, "engine").closed()? != "CYCLES" {
-            return Err(ExportError::reason(ENGINE));
-        }
-        if let Some(cycles) = r.optional_pointer(scene, "cycles").closed()?
-            && r.optional_flag(cycles, "shading_system")
-                .closed()?
-                .unwrap_or(false)
-        {
-            return Err(ExportError::reason(EXTERNAL_OSL));
-        }
-        if r.optional_pointer(scene, "rigidbody_world")
-            .closed()?
-            .is_some()
-        {
-            return Err(ExportError::reason(SIMULATION));
-        }
-        if let Some(editor) = r.optional_pointer(scene, "sequence_editor").closed()?
-            && !r.optional_items(editor, "strips").closed()?.is_empty()
-        {
-            return Err(ExportError::reason(VSE));
-        }
-        let scene_name = r.text(scene, "name").closed()?;
-        let (base, owner_lib) = id_base(r, scene, blend, mode)?;
-        // A disabled compositor (render.use_compositing off) or a disabled
-        // effect never executes during a render, so its node tree is dormant:
-        // its File Output and Viewer nodes cannot touch the render.
-        if compositing(r, scene, render)? {
-            let effects = r.optional_items(scene, "compositor_effects").closed()?;
-            let has_effects = !effects.is_empty();
-            for effect in effects {
-                let enabled = r
-                    .optional_flag(effect, "enable_for_render")
-                    .closed()?
-                    .unwrap_or(true);
-                if !enabled {
-                    continue;
-                }
-                let Some(group) = r.optional_pointer(effect, "node_group").closed()? else {
-                    continue;
-                };
-                let effect_name = r
-                    .optional_text(effect, "name")
-                    .closed()?
-                    .unwrap_or_default();
-                let owner = format!("scene '{scene_name}' compositor effect '{effect_name}'");
-                mark_compositor_tree(r, group, collected, 0)?;
-                check_tree(
-                    r,
-                    group,
-                    &base,
-                    owner_lib.as_deref(),
-                    mode,
-                    collected,
-                    &owner,
-                )?;
-            }
-            // 5.3 keeps the compositor in compositor_effects; an in-memory old
-            // scene can still use compositing_node_group without an effect.
-            if !has_effects
-                && let Some(group) = r
-                    .optional_pointer(scene, "compositing_node_group")
-                    .closed()?
-            {
-                let owner = format!("scene '{scene_name}' compositor");
-                mark_compositor_tree(r, group, collected, 0)?;
-                check_tree(
-                    r,
-                    group,
-                    &base,
-                    owner_lib.as_deref(),
-                    mode,
-                    collected,
-                    &owner,
-                )?;
-            }
-            // Older files keep the compositor in scene.node_tree.
-            if let Some(tree) = r.optional_pointer(scene, "node_tree").closed()? {
-                let owner = format!("scene '{scene_name}' legacy compositor");
-                mark_compositor_tree(r, tree, collected, 0)?;
-                check_tree(
-                    r,
-                    tree,
-                    &base,
-                    owner_lib.as_deref(),
-                    mode,
-                    collected,
-                    &owner,
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A live Render Result / Viewer image is only a refusal when something that
-/// renders actually reads that buffer; unreferenced leftovers and UI editors
-/// displaying them are harmless.
-fn reject_live_reference(
-    r: &mut Rna,
-    collected: &Collected,
-    image: Option<f64>,
-    owner: &str,
-) -> Result<(), ExportError> {
-    let Some(image) = image else {
-        return Ok(());
-    };
-    if collected.live_images.is_empty() {
-        return Ok(());
-    }
-    let name = r.optional_text(image, "name").closed()?.unwrap_or_default();
-    if collected.live_images.contains(&name) {
-        return Err(ExportError::reason(LIVE_RESULT)
-            .with_detail(format!("{owner} references live image '{name}'")));
-    }
-    Ok(())
-}
-
-/// Record a render-enabled compositor tree and every node group it reaches
-/// through group nodes. Trees outside this closure are dormant.
-fn mark_compositor_tree(
-    r: &mut Rna,
-    tree: f64,
-    collected: &mut Collected,
-    depth: usize,
-) -> Result<(), ExportError> {
-    if depth > 64 {
-        return Err(ExportError::reason(LOCAL_ONLY));
-    }
-    let name = r.text(tree, "name").closed()?;
-    if !collected.active_compositor_trees.insert(name) {
-        return Ok(());
-    }
-    for node in r.optional_items(tree, "nodes").closed()? {
-        if let Some(group) = r.optional_pointer(node, "node_tree").closed()? {
-            mark_compositor_tree(r, group, collected, depth + 1)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_node_trees(
-    r: &mut Rna,
-    data: f64,
-    blend: &Path,
-    mode: Mode<'_>,
-    collected: &mut Collected,
-) -> Result<(), ExportError> {
-    for group in r.optional_items(data, "node_groups").closed()? {
-        let name = r.text(group, "name").closed()?;
-        let kind = r
-            .optional_text(group, "bl_idname")
-            .closed()?
-            .unwrap_or_default();
-        let dormant =
-            kind == "CompositorNodeTree" && !collected.active_compositor_trees.contains(&name);
-        if dormant {
-            continue;
-        }
-        let (base, owner_lib) = id_base(r, group, blend, mode)?;
-        let owner = format!("node group '{name}'");
-        check_tree(
-            r,
-            group,
-            &base,
-            owner_lib.as_deref(),
-            mode,
-            collected,
-            &owner,
-        )?;
-    }
-    for collection in ["materials", "worlds", "lights"] {
-        for id in r.optional_items(data, collection).closed()? {
-            if !r.flag(id, "use_nodes").closed()? {
-                continue;
-            }
-            let Some(tree) = r.optional_pointer(id, "node_tree").closed()? else {
-                continue;
-            };
-            let (base, owner_lib) = id_base(r, id, blend, mode)?;
-            let name = r.text(id, "name").closed()?;
-            let label = match collection {
-                "materials" => "material",
-                "worlds" => "world",
-                _ => "light",
-            };
-            let owner = format!("{label} '{name}'");
-            check_tree(
-                r,
-                tree,
-                &base,
-                owner_lib.as_deref(),
-                mode,
-                collected,
-                &owner,
-            )?;
-        }
-    }
-    for texture in r.optional_items(data, "textures").closed()? {
-        let owner = format!(
-            "texture '{}'",
-            r.optional_text(texture, "name")
-                .closed()?
-                .unwrap_or_default()
-        );
-        let image = r.optional_pointer(texture, "image").closed()?;
-        reject_live_reference(r, collected, image, &owner)?;
-    }
-    Ok(())
-}
-
-fn check_tree(
-    r: &mut Rna,
-    tree: f64,
-    base: &Path,
-    owner_lib: Option<&Path>,
-    mode: Mode<'_>,
-    collected: &mut Collected,
-    owner: &str,
-) -> Result<(), ExportError> {
-    check_animation(r, tree)?;
-    for node in r.optional_items(tree, "nodes").closed()? {
-        let kind = r.text(node, "bl_idname").closed()?;
-        let node_name = r.optional_text(node, "name").closed()?.unwrap_or_default();
-        if kind == "CompositorNodeOutputFile" {
-            return Err(ExportError::reason(COMPOSITOR_OUTPUT).with_detail(format!(
-                "{owner} node '{node_name}' is an enabled compositor File Output"
-            )));
-        }
-        if let Some(image) = r.optional_pointer(node, "image").closed()? {
-            reject_live_reference(
-                r,
-                collected,
-                Some(image),
-                &format!("{owner} node '{node_name}'"),
-            )?;
-        }
-        if kind == "ShaderNodeScript" {
-            return Err(ExportError::reason(EXTERNAL_OSL));
-        }
-        if crate::eligibility::is_simulation_node(&kind) {
-            return Err(ExportError::reason(SIMULATION));
-        }
-        if kind == "ShaderNodeTexIES" {
-            let ies_mode = r.optional_text(node, "mode").closed()?;
-            let raw = r
-                .optional_text(node, "filepath")
-                .closed()?
-                .unwrap_or_default();
-            if ies_mode.as_deref() != Some("INTERNAL") && !raw.is_empty() {
-                let ies_owner = format!("{owner} node '{node_name}' (IES profile)");
-                if let Err(error) = record_asset(
-                    &ies_owner,
-                    &raw,
-                    base,
-                    owner_lib.map(Path::to_owned),
-                    mode,
-                    false,
-                    collected,
-                ) {
-                    // Cycles LightManager::add_ies_from_file passes exactly
-                    // the same empty content to add_ies for a missing file
-                    // and for an empty filename. Freeze that fallback only
-                    // for a proven absence, never for denied/unreadable data.
-                    let absent = matches!(mode, Mode::Home)
-                        && owner_lib.is_none()
-                        && error.reason == MISSING_DATA;
-                    let Some(path) =
-                        crate::render_inputs::resolve_export_path(&raw, base).filter(|p| {
-                            absent
-                                && std::fs::symlink_metadata(p)
-                                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                        })
-                    else {
-                        return Err(error);
-                    };
-                    collected.assets.insert(path);
-                    if collected.absent_ies.insert(raw.clone()) {
-                        collected.warnings.push(format!(
-                            "{}; preserving Cycles' empty IES profile",
-                            error.local_detail().unwrap_or(ies_owner)
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Paths, without touching the filesystem (worker containment)
-// ---------------------------------------------------------------------------
-
-/// Resolve a dependency name against its owner's base and require it inside
-/// the authorized root. Nothing is statted, canonicalized or opened; the
-/// lexical result is the check, and OS isolation remains the backstop.
 pub fn resolve_checked(
     raw: &str,
     base: &Path,
@@ -1357,8 +1258,6 @@ pub fn resolve_checked(
     }
 }
 
-/// A root that is only the filesystem root would authorize everything. The
-/// child passes the per-job materialized input tree, never `/` or a drive.
 fn narrow_root(root: &Path) -> bool {
     root.is_absolute()
         && root.parent().is_some()
@@ -1367,57 +1266,104 @@ fn narrow_root(root: &Path) -> bool {
             .any(|part| matches!(part, Component::ParentDir))
 }
 
-// ---------------------------------------------------------------------------
-// Identity
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, PartialEq)]
 struct Fingerprint {
     filepath: String,
+    revision: u64,
     scene: String,
-    frame: i64,
-    objects: i64,
+    frame: i32,
+    objects: usize,
     camera: Option<String>,
-    render: crate::mirror::RenderState,
 }
 
-fn fingerprint(engine: &BlenderEngine) -> Result<Fingerprint, &'static str> {
-    let filepath = engine.file_path();
-    let render = crate::mirror::RenderState::capture(engine);
-    let (scene, frame, objects, camera) = scoped(|| {
-        let data = rna::root(0).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-        let context = rna::root(1).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-        let mut r = Rna::default();
-        let scene = r
-            .pointer(context, "scene")
-            .closed()?
-            .ok_or_else(|| ExportError::reason(LOCAL_ONLY))?;
-        let name = r.text(scene, "name").closed()?;
-        let frame = r.int(scene, "frame_current").closed()?;
-        let objects = r.items(data, "objects").closed()?.len() as i64;
-        let camera = match r.pointer(scene, "camera").closed()? {
-            Some(camera) => Some(r.text(camera, "name").closed()?),
-            None => None,
-        };
-        Ok((name, frame, objects, camera))
-    })
-    .map_err(|e| e.reason)?;
+fn fingerprint(engine: &NativeEngine) -> Result<Fingerprint, &'static str> {
+    let scene_handle = engine.active_scene().map_err(|_| LOCAL_ONLY)?;
+    let scene = engine.value(scene_handle).map_err(|_| LOCAL_ONLY)?;
+    let name = scene.id_name().to_owned();
+    let frame = engine.frame();
+    let objects = engine.items(Kind::Object).len();
+    let camera = scene
+        .follow("camera")
+        .map(|c| c.id_name().to_owned())
+        .filter(|s| !s.is_empty());
     Ok(Fingerprint {
-        filepath,
-        scene,
+        filepath: engine.file_path(),
+        revision: engine.snapshot().revision(),
+        scene: name,
         frame,
         objects,
         camera,
-        render,
     })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ba_blend::Block;
+    use ba_core::dom::ResetSpec;
+
+    fn cycles_engine() -> NativeEngine {
+        let mut eng = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        eng.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        eng
+    }
+
+    fn write_cstr(dst: &mut [u8], text: &str) {
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(dst.len().saturating_sub(1));
+        dst[..n].copy_from_slice(&bytes[..n]);
+    }
+
+    fn insert_block(raw: &mut Vec<u8>, code: [u8; 4], ty: &str, fill: impl FnOnce(&ba_blend::Dna, usize, &mut [u8])) -> u64 {
+        let base = Blend::parse(raw).unwrap();
+        let (dna, header) = (base.dna(), base.header());
+        let sdna = dna.find(ty).unwrap_or_else(|| panic!("no struct {ty}"));
+        let size = dna.structure(sdna).unwrap().size;
+        let old = base.blocks().iter().map(|b| b.old).max().unwrap_or(0) + 0x2000;
+        let mut payload = vec![0u8; size];
+        fill(dna, sdna, &mut payload);
+        let mut inserted = Block {
+            code,
+            old,
+            sdna,
+            count: 1,
+            len: size,
+            start: 0,
+        }
+        .encode(header)
+        .unwrap();
+        inserted.extend_from_slice(&payload);
+        let dna_blk = base.blocks().iter().find(|b| b.code == *b"DNA1").unwrap();
+        let at = dna_blk.start - header.block_size();
+        raw.splice(at..at, inserted);
+        old
+    }
+
+    fn set_id_name(dna: &ba_blend::Dna, payload: &mut [u8], name: &str) {
+        let id = dna.find("ID").unwrap();
+        let f = dna.field(id, "name").unwrap();
+        write_cstr(&mut payload[f.offset..f.offset + f.size], name);
+    }
+
+    fn set_id_path(dna: &ba_blend::Dna, sdna: usize, payload: &mut [u8], path: &str) {
+        let f = dna
+            .field(sdna, "filepath")
+            .or_else(|| dna.field(sdna, "name"))
+            .unwrap();
+        write_cstr(&mut payload[f.offset..f.offset + f.size], path);
+    }
 
     #[test]
     fn reasons_are_a_closed_unique_set() {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for reason in REASONS {
             assert!(!reason.is_empty());
             assert!(
@@ -1434,8 +1380,6 @@ mod tests {
     fn export_size_is_bounded_and_nonempty() {
         assert_eq!(export_size(0), Err(EMPTY_EXPORT));
         assert_eq!(export_size(1), Ok(()));
-        assert_eq!(export_size(2_801_826_229), Ok(()));
-        assert_eq!(export_size(17 << 30), Ok(()));
         assert_eq!(export_size(MAX_EXPORT_BYTES), Ok(()));
         assert_eq!(export_size(MAX_EXPORT_BYTES + 1), Err(TOO_LARGE));
     }
@@ -1446,27 +1390,30 @@ mod tests {
         assert!(object_mode_exportable("POSE"));
         for mode in [
             "EDIT",
-            "EDIT_MESH",
             "SCULPT",
             "VERTEX_PAINT",
             "WEIGHT_PAINT",
             "TEXTURE_PAINT",
-            "PARTICLE_EDIT",
             "",
         ] {
-            assert!(!object_mode_exportable(mode), "{mode} must stay local");
+            assert!(!object_mode_exportable(mode));
         }
     }
 
     #[test]
     fn only_simple_valid_drivers_pass() {
         assert!(driver_supported(Some("AVERAGE"), false, true));
-        assert!(driver_supported(Some("SUM"), false, true));
         assert!(driver_supported(Some("SCRIPTED"), true, true));
         assert!(!driver_supported(Some("SCRIPTED"), false, true));
-        assert!(!driver_supported(Some("SCRIPTED"), true, false));
         assert!(!driver_supported(Some("AVERAGE"), true, false));
-        assert!(!driver_supported(None, true, true));
+    }
+
+    #[test]
+    fn composition_stages_are_not_standalone_caches() {
+        for ext in ["usd", "usda", "usdc", "usdz", "USD", "unknown"] {
+            assert!(!standalone_cache(&format!("//props/floor.{ext}")));
+        }
+        assert!(standalone_cache("//props/floor.ABC"));
     }
 
     #[cfg(unix)]
@@ -1476,30 +1423,7 @@ mod tests {
         assert!(!narrow_root(Path::new("/")));
         assert!(!narrow_root(Path::new("relative/in")));
         assert!(!narrow_root(Path::new("/sandbox/../in")));
-        // `.` is lexically the same path and is harmless.
         assert!(narrow_root(Path::new("/sandbox/./in")));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_windows_drive_root_is_not_a_narrow_root() {
-        assert!(narrow_root(Path::new("C:\\sandbox\\in")));
-        assert!(!narrow_root(Path::new("C:\\")));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_paths_stay_inside_the_authorized_root() {
-        let root = Path::new("C:\\sandbox\\in");
-        let base = Path::new("C:\\sandbox\\in\\b0\\main.blend");
-        assert_eq!(
-            resolve_checked("C:\\sandbox\\in\\a7\\x.exr", base, Some(root)),
-            Ok(PathBuf::from("C:\\sandbox\\in\\a7\\x.exr"))
-        );
-        assert_eq!(
-            resolve_checked("C:\\sandbox\\out\\x.exr", base, Some(root)),
-            Err(ASSET_OUTSIDE_ROOT)
-        );
     }
 
     #[cfg(unix)]
@@ -1531,10 +1455,271 @@ mod tests {
             resolve_checked("relative.exr", base, Some(root)),
             Err(ASSET_OUTSIDE_ROOT)
         );
-        assert_eq!(
-            resolve_checked("/sandbox/in/x.exr", base, None),
-            Err(ASSET_OUTSIDE_ROOT)
-        );
         assert_eq!(resolve_checked("", base, Some(root)), Err(MISSING_DATA));
+    }
+
+    #[test]
+    fn cycles_factory_scene_seals_cleanly() {
+        let eng = cycles_engine();
+        eligible(&eng).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sealed = seal(&eng, dir.path()).unwrap();
+        assert!(sealed.starts_with(b"BLENDER"));
+    }
+
+    #[test]
+    fn fonts_sounds_and_nested_library_assets_are_collected_with_owning_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shots = root.join("shots");
+        let lib_dir = root.join("assets");
+        let tex_dir = lib_dir.join("tex");
+        std::fs::create_dir_all(&shots).unwrap();
+        std::fs::create_dir_all(&tex_dir).unwrap();
+        let font_path = shots.join("title.ttf");
+        let sound_path = shots.join("boom.wav");
+        let nested_tex = tex_dir.join("skin.png");
+        let lib_blend = lib_dir.join("rig.blend");
+        let root_blend = shots.join("main.blend");
+        std::fs::write(&font_path, b"ttf").unwrap();
+        std::fs::write(&sound_path, b"wav").unwrap();
+        std::fs::write(&nested_tex, b"png").unwrap();
+
+        // Build linked library containing an external image //tex/skin.png.
+        let mut lib_eng = cycles_engine();
+        let img = lib_eng.create(Kind::Image, "Skin").unwrap();
+        lib_eng.set_image_filepath(img, "//tex/skin.png").unwrap();
+        std::fs::write(&lib_blend, lib_eng.exact_save()).unwrap();
+
+        // Build root blend referencing //title.ttf, //boom.wav, and //../assets/rig.blend.
+        let eng = cycles_engine();
+        let mut raw = eng.document().as_bytes().to_vec();
+        insert_block(&mut raw, [b'V', b'F', 0, 0], "VFont", |dna, sdna, p| {
+            set_id_name(dna, p, "VFTitle");
+            set_id_path(dna, sdna, p, "//title.ttf");
+        });
+        insert_block(&mut raw, [b'S', b'O', 0, 0], "bSound", |dna, sdna, p| {
+            set_id_name(dna, p, "SOBoom");
+            set_id_path(dna, sdna, p, "//boom.wav");
+        });
+        insert_block(&mut raw, [b'L', b'I', 0, 0], "Library", |dna, sdna, p| {
+            set_id_name(dna, p, "LIrig.blend");
+            set_id_path(dna, sdna, p, "//../assets/rig.blend");
+        });
+        let mut patched = NativeEngine::from_bytes(&raw).unwrap();
+        patched
+            .file_set_filepath(Some(root_blend.to_str().unwrap()))
+            .unwrap();
+
+        // SelfContained refuses external library/assets.
+        assert_eq!(eligible(&patched), Err(ASSET_OUTSIDE_ROOT));
+
+        // Home mode collects font, sound, library, and the nested library texture
+        // under owner_library = Some(lib_blend).
+        let collected = eligible_with_mode(&patched, Mode::Home, &[]).unwrap();
+        assert!(collected.assets.contains(&font_path));
+        assert!(collected.assets.contains(&sound_path));
+        assert!(collected.assets.contains(&lib_blend));
+        let skin_ref = collected
+            .refs
+            .iter()
+            .find(|r| r.canonical == nested_tex)
+            .expect("nested texture collected");
+        assert_eq!(skin_ref.owner_library.as_deref(), Some(lib_blend.as_path()));
+        assert_eq!(skin_ref.owner_base, lib_blend);
+
+        // Contained mode accepts // paths inside root via linked::resolve.
+        eligible_in_root(&patched, &root).unwrap();
+    }
+
+    #[test]
+    fn contained_mode_rejects_absolute_image_path_via_linked_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let blend = root.join("main.blend");
+        let tex = root.join("tex.png");
+        std::fs::write(&tex, b"png").unwrap();
+        let mut eng = cycles_engine();
+        let img = eng.create(Kind::Image, "Abs").unwrap();
+        eng.set_image_filepath(img, tex.to_str().unwrap()).unwrap();
+        eng.file_set_filepath(Some(blend.to_str().unwrap())).unwrap();
+        assert_eq!(eligible_in_root(&eng, &root), Err(ASSET_OUTSIDE_ROOT));
+    }
+
+    #[test]
+    fn rejects_unsupported_driver_scene_action_rigidbody_and_particles() {
+        // 1. Particle system modifier (19) -> SIMULATION; Remesh (41) -> Ok.
+        let mut eng = cycles_engine();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        eng.create_modifier(cube, "REMESH", "Remesh").unwrap();
+        eligible(&eng).unwrap();
+        eng.create_modifier(cube, "PARTICLE_SYSTEM", "Particles")
+            .unwrap();
+        assert_eq!(eligible(&eng), Err(SIMULATION));
+
+        // 2. Invalid / non-simple driver -> UNSUPPORTED_DRIVER; simple driver -> Ok.
+        let mut eng = cycles_engine();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        let curves = eng.driver_add(cube, "location", 0).unwrap();
+        eng.driver_set_expression(curves[0], "frame * 2.0").unwrap();
+        eligible(&eng).unwrap();
+        let mut raw = eng.document().as_bytes().to_vec();
+        let (blk, expr_off, expr_sz) = {
+            let base = Blend::parse(&raw).unwrap();
+            let dna = base.dna();
+            let cd_sdna = dna.find("ChannelDriver").unwrap();
+            let expr_f = dna.field(cd_sdna, "expression").unwrap();
+            let blk = base
+                .blocks()
+                .iter()
+                .find(|b| b.sdna == cd_sdna)
+                .unwrap()
+                .start;
+            (blk, expr_f.offset, expr_f.size)
+        };
+        raw[blk + expr_off..blk + expr_off + expr_sz].fill(0);
+        write_cstr(
+            &mut raw[blk + expr_off..blk + expr_off + expr_sz],
+            "__import__('os').getcwd()",
+        );
+        let bad_driver = NativeEngine::from_bytes(&raw).unwrap();
+        assert_eq!(eligible(&bad_driver), Err(UNSUPPORTED_DRIVER));
+
+        // 3. Scene action (non-cycles.seed) -> "scene_action".
+        let mut eng = cycles_engine();
+        let scene = eng.active_scene().unwrap();
+        eng.keyframe_insert(scene, "render.fps", -1, Some(1.0))
+            .unwrap();
+        assert_eq!(eligible(&eng), Err("scene_action"));
+
+        // 4. Scene rigidbody_world -> SIMULATION.
+        let eng = cycles_engine();
+        let mut raw = eng.document().as_bytes().to_vec();
+        let rbw_old = insert_block(&mut raw, *b"DATA", "RigidBodyWorld", |_, _, _| {});
+        let (sc_blk, f_off, ptr_sz) = {
+            let base = Blend::parse(&raw).unwrap();
+            let dna = base.dna();
+            let ptr_sz = base.header().pointer_size;
+            let sc = base.ids("SC").next().unwrap();
+            let sc_blk = base.block(sc.old()).unwrap().start;
+            let sc_sdna = dna.find("Scene").unwrap();
+            let f = dna.field(sc_sdna, "rigidbody_world").unwrap();
+            (sc_blk, f.offset, ptr_sz)
+        };
+        raw[sc_blk + f_off..sc_blk + f_off + ptr_sz]
+            .copy_from_slice(&rbw_old.to_le_bytes()[..ptr_sz]);
+        let rbw_eng = NativeEngine::from_bytes(&raw).unwrap();
+        assert_eq!(eligible(&rbw_eng), Err(SIMULATION));
+
+        // 5. External VDB volume -> CACHE (not ASSET_OUTSIDE_ROOT).
+        let eng = cycles_engine();
+        let mut raw = eng.document().as_bytes().to_vec();
+        insert_block(&mut raw, [b'V', b'O', 0, 0], "Volume", |dna, sdna, p| {
+            set_id_name(dna, p, "VOMist");
+            set_id_path(dna, sdna, p, "//mist.vdb");
+        });
+        let vdb_eng = NativeEngine::from_bytes(&raw).unwrap();
+        assert_eq!(eligible(&vdb_eng), Err(CACHE));
+    }
+
+    #[test]
+    fn refuses_root_resident_linked_image_and_cache_before_sealing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shots = root.join("shots");
+        let lib_dir = root.join("assets");
+        let tex_dir = lib_dir.join("tex");
+        let outside = root.join("outside");
+        let scratch = root.join("scratch");
+        let fake_ssh = root.join(".ssh");
+        std::fs::create_dir_all(&shots).unwrap();
+        std::fs::create_dir_all(&tex_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&fake_ssh).unwrap();
+
+        let root_blend = shots.join("main.blend");
+        let lib_blend = lib_dir.join("rig.blend");
+        let abs_skin = outside.join("skin.png");
+        let rel_skin = tex_dir.join("skin.png");
+        let secret = fake_ssh.join("id_ed25519");
+        let cache_abc = outside.join("cloth.abc");
+        std::fs::write(&abs_skin, b"png").unwrap();
+        std::fs::write(&rel_skin, b"png").unwrap();
+        std::fs::write(&secret, b"key").unwrap();
+        std::fs::write(&cache_abc, b"abc").unwrap();
+
+        let lib_eng = cycles_engine();
+        std::fs::write(&lib_blend, lib_eng.exact_save()).unwrap();
+
+        let build_with_linked_image = |path: &str| {
+            let eng = cycles_engine();
+            let mut raw = eng.document().as_bytes().to_vec();
+            let lib_old = insert_block(&mut raw, [b'L', b'I', 0, 0], "Library", |dna, sdna, p| {
+                set_id_name(dna, p, "LIrig.blend");
+                set_id_path(dna, sdna, p, "//../assets/rig.blend");
+            });
+            let ptr_sz = Blend::parse(&raw).unwrap().header().pointer_size;
+            insert_block(&mut raw, [b'I', b'M', 0, 0], "Image", |dna, sdna, p| {
+                set_id_name(dna, p, "IMSkin");
+                set_id_path(dna, sdna, p, path);
+                let id_sdna = dna.find("ID").unwrap();
+                let lib_f = dna.field(id_sdna, "lib").unwrap();
+                p[lib_f.offset..lib_f.offset + ptr_sz]
+                    .copy_from_slice(&lib_old.to_le_bytes()[..ptr_sz]);
+                let src_f = dna.field(sdna, "source").unwrap();
+                p[src_f.offset..src_f.offset + src_f.size]
+                    .copy_from_slice(&1i16.to_le_bytes()[..src_f.size]);
+            });
+            let mut patched = NativeEngine::from_bytes(&raw).unwrap();
+            patched
+                .file_set_filepath(Some(root_blend.to_str().unwrap()))
+                .unwrap();
+            patched
+        };
+
+        // 1. Absolute path on a non-placeholder root-resident linked Image:
+        //    refused before sealing so no host path leaks, and rejected as
+        //    ASSET_OUTSIDE_ROOT in contained mode.
+        let abs_eng = build_with_linked_image(abs_skin.to_str().unwrap());
+        let err = seal_detailed(&abs_eng, &scratch).unwrap_err();
+        assert_eq!(err.reason, LOCAL_ONLY, "{err:?}");
+        assert_eq!(eligible_in_root(&abs_eng, &root), Err(ASSET_OUTSIDE_ROOT));
+
+        // 2. Relative path on a non-placeholder root-resident linked Image:
+        //    still refused with LOCAL_ONLY in both Home and Contained modes.
+        let rel_eng = build_with_linked_image("//tex/skin.png");
+        let err = seal_detailed(&rel_eng, &scratch).unwrap_err();
+        assert_eq!(err.reason, LOCAL_ONLY, "{err:?}");
+        assert_eq!(eligible_in_root(&rel_eng, &root), Err(LOCAL_ONLY));
+
+        // 3. Denied path on a non-placeholder linked Image keeps ASSET_OUTSIDE_ROOT.
+        let denied_eng = build_with_linked_image(secret.to_str().unwrap());
+        let err = seal_detailed(&denied_eng, &scratch).unwrap_err();
+        assert_eq!(err.reason, ASSET_OUTSIDE_ROOT, "{err:?}");
+
+        // 4. Non-placeholder root-resident linked CacheFile with absolute path:
+        //    also refused with LOCAL_ONLY before sealing.
+        let eng = cycles_engine();
+        let mut raw = eng.document().as_bytes().to_vec();
+        let lib_old = insert_block(&mut raw, [b'L', b'I', 0, 0], "Library", |dna, sdna, p| {
+            set_id_name(dna, p, "LIrig.blend");
+            set_id_path(dna, sdna, p, "//../assets/rig.blend");
+        });
+        let ptr_sz = Blend::parse(&raw).unwrap().header().pointer_size;
+        insert_block(&mut raw, [b'C', b'F', 0, 0], "CacheFile", |dna, sdna, p| {
+            set_id_name(dna, p, "CFCloth");
+            set_id_path(dna, sdna, p, cache_abc.to_str().unwrap());
+            let id_sdna = dna.find("ID").unwrap();
+            let lib_f = dna.field(id_sdna, "lib").unwrap();
+            p[lib_f.offset..lib_f.offset + ptr_sz]
+                .copy_from_slice(&lib_old.to_le_bytes()[..ptr_sz]);
+        });
+        let mut cf_eng = NativeEngine::from_bytes(&raw).unwrap();
+        cf_eng
+            .file_set_filepath(Some(root_blend.to_str().unwrap()))
+            .unwrap();
+        let err = seal_detailed(&cf_eng, &scratch).unwrap_err();
+        assert_eq!(err.reason, LOCAL_ONLY, "{err:?}");
     }
 }

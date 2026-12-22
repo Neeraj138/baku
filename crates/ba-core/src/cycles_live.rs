@@ -110,7 +110,7 @@ struct Config {
     denoise: bool,
 }
 
-fn executable_name() -> &'static str {
+pub fn executable_name() -> &'static str {
     if cfg!(windows) {
         "ba-cycles-worker.exe"
     } else {
@@ -207,7 +207,7 @@ pub fn discover_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
     discover(bundled, |key| std::env::var_os(key), discovery_candidates)
 }
 
-fn discover_binary(requested: &Path) -> Result<PathBuf> {
+pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
     if requested.as_os_str().is_empty() {
         return discover_worker(&[]);
     }
@@ -1657,6 +1657,18 @@ def emit(rev, w, h, spp, seq, den):
         "shm_path": path, "meshes": 0, "shaders": 0, "objects": 0, "camera": 0}), flush=True)
     return path
 "#;
+
+    #[test]
+    fn discovery_candidates_includes_lib_cycles() {
+        let suffix = Path::new("lib/cycles").join(executable_name());
+        assert!(
+            discovery_candidates()
+                .iter()
+                .any(|candidate| candidate.ends_with(&suffix)),
+            "expected a candidate ending in {}",
+            suffix.display()
+        );
+    }
 
     #[test]
     fn validates_configuration_before_spawning() {

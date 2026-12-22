@@ -213,7 +213,13 @@ impl NativeEngine {
         self.gpu
     }
     pub fn gpu_info_json(&self) -> Result<String> {
-        Ok(json!({"enabled":self.gpu,"device":self.renderer.as_ref().map(|r|r.config().device.as_str())}).to_string())
+        let device = self.renderer.as_ref().map(|r| r.config().device.as_str());
+        let backend = if !self.gpu {
+            "NONE"
+        } else {
+            device.unwrap_or("lazy")
+        };
+        Ok(json!({"enabled": self.gpu, "backend": backend, "device": device}).to_string())
     }
     pub fn gpu_release(&mut self) -> Result<()> {
         self.renderer.take();
@@ -367,8 +373,58 @@ impl NativeEngine {
         timeout: Duration,
         progress: impl FnMut(&LiveFrame),
     ) -> Result<RenderOutput> {
+        self.render_cycles_output_cancellable(config, timeout, || false, progress)
+    }
+    /// Like [`Self::render_cycles_output`], also polling `cancelled` on each wait slice.
+    pub fn render_cycles_output_cancellable(
+        &mut self,
+        config: LiveConfig,
+        timeout: Duration,
+        mut cancelled: impl FnMut() -> bool,
+        mut progress: impl FnMut(&LiveFrame),
+    ) -> Result<RenderOutput> {
         let started = Instant::now();
-        let frame = self.render_cycles(config, timeout, progress)?;
+        let revision = self.snapshot().revision();
+        let target = *config
+            .samples
+            .last()
+            .ok_or_else(|| ShimError::value("missing sample milestone"))?;
+        let cancel = self.cancel_token();
+        let start = cancel.counter();
+        if self.delivered == Some(revision) {
+            self.renderer.take();
+        }
+        let live = self.live_renderer(config)?;
+        let result = loop {
+            if start != cancel.counter() || cancelled() {
+                break Err(ShimError::invalid("The render was cancelled"));
+            }
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break Err(ShimError::invalid("live frame timed out"));
+            }
+            match live.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(frame) if frame.revision == revision => {
+                    progress(&frame);
+                    if frame.samples_done >= target {
+                        break Ok(frame);
+                    }
+                }
+                Ok(_) => continue,
+                Err(e) if e.to_string() == "timed out waiting for live frame" => continue,
+                Err(e) => break Err(e.into()),
+            }
+        };
+        let frame = match result {
+            Ok(frame) => {
+                self.delivered = Some(revision);
+                frame
+            }
+            Err(err) => {
+                self.renderer.take();
+                return Err(err);
+            }
+        };
         let snapshot = self.snapshot();
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderOutput::from_live(frame, &snapshot, elapsed_ms))

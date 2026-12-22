@@ -145,30 +145,24 @@ fn dir_holds(dir: &Path, device: u64, inode: u64) -> bool {
     })
 }
 
-/// A program's write may not stand in for a save, a project commit or an extension install:
-/// managed scene files, the extension lockfile and the extension store are read-only to it,
-/// under any name (a hard link to one of them included).
-pub(super) fn refuse_protected_write(
-    op: &str,
-    path: &str,
-    full: &Path,
-    root: &Path,
-) -> Result<(), CommandError> {
-    let managed =
-        ba_edit::lineage::managed(full).map_err(|e| invalid(format!("fs.{op} '{path}': {e}")))?;
-    if managed {
-        return Err(invalid(format!(
-            "fs.{op} '{path}': edit sources and project state are managed; use session.save or ba edit."
-        )));
+/// What a file is when a program's write may not stand in for the session's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Protected {
+    /// An edit source or project state: written by a save or a project commit.
+    Managed,
+    /// The extension lockfile or a file of the extension store, under any name (a hard link
+    /// to one of them included): written by an extension install.
+    ExtensionStore,
+}
+
+/// Whether `full` is a file a program may not write. A hard link is followed to the stores of
+/// the directories from the file up to `root`.
+pub(super) fn protected(full: &Path, root: &Path) -> Result<Option<Protected>, String> {
+    if ba_edit::lineage::managed(full).map_err(|e| e.to_string())? {
+        return Ok(Some(Protected::Managed));
     }
-    let store = || {
-        invalid(format!(
-            "fs.{op} '{path}': refused write to Baku's extension lockfile or store (.baku/extensions is read-only to scripts)"
-        ))
-        .with_hint("Manage extensions only via `ba extension install|remove|verify`.")
-    };
     if is_extension_store_path(full) {
-        return Err(store());
+        return Ok(Some(Protected::ExtensionStore));
     }
     if let Some((device, inode, names)) = file_rollback::file_identity(full)
         && names > 1
@@ -180,7 +174,7 @@ pub(super) fn refuse_protected_write(
                 .is_some_and(|(d, i, _)| d == device && i == inode);
             let extensions = base.join(".baku").join("extensions");
             if aliases_lock || (extensions.is_dir() && dir_holds(&extensions, device, inode)) {
-                return Err(store());
+                return Ok(Some(Protected::ExtensionStore));
             }
             if base == root {
                 break;
@@ -188,7 +182,28 @@ pub(super) fn refuse_protected_write(
             dir = base.parent();
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// A program's write may not stand in for a save, a project commit or an extension install:
+/// managed scene files, the extension lockfile and the extension store are read-only to it,
+/// under any name (a hard link to one of them included).
+pub(super) fn refuse_protected_write(
+    op: &str,
+    path: &str,
+    full: &Path,
+    root: &Path,
+) -> Result<(), CommandError> {
+    match protected(full, root).map_err(|e| invalid(format!("fs.{op} '{path}': {e}")))? {
+        None => Ok(()),
+        Some(Protected::Managed) => Err(invalid(format!(
+            "fs.{op} '{path}': edit sources and project state are managed; use session.save or ba edit."
+        ))),
+        Some(Protected::ExtensionStore) => Err(invalid(format!(
+            "fs.{op} '{path}': refused write to Baku's extension lockfile or store (.baku/extensions is read-only to scripts)"
+        ))
+        .with_hint("Manage extensions only via `ba extension install|remove|verify`.")),
+    }
 }
 
 /// Windows opens a device (`CON`, `NUL`, `COM1`) wherever its name appears in a path, and a colon
@@ -231,7 +246,13 @@ pub struct Jail {
     pub modules: Vec<PathBuf>,
     /// The most bytes one read or write transfers.
     pub max_bytes: u64,
+    /// The session's extension project, and the verified asset files of it this run was
+    /// handed: each readable as that one file, not as a directory.
+    ext_project: Option<PathBuf>,
+    asset_views: std::sync::Arc<std::sync::Mutex<AssetViews>>,
 }
+
+type AssetViews = std::collections::HashMap<PathBuf, ba_ext::AssetSpec>;
 
 impl Jail {
     pub fn new(root: Option<PathBuf>, modules: Vec<PathBuf>, max_bytes: u64) -> Self {
@@ -240,7 +261,24 @@ impl Jail {
             root: root.map(plain),
             modules: modules.into_iter().map(plain).collect(),
             max_bytes,
+            ext_project: None,
+            asset_views: Default::default(),
         }
+    }
+
+    /// The jail of a run in a session bound to an extension project.
+    pub fn with_extensions(mut self, project: Option<PathBuf>) -> Self {
+        self.ext_project = project;
+        self
+    }
+
+    /// Let the run read `path`, an asset the extension store verified against `spec`.
+    #[cfg(feature = "script")]
+    pub(super) fn grant_asset(&self, path: PathBuf, spec: ba_ext::AssetSpec) {
+        self.asset_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path, spec);
     }
 
     /// The root from script.run's root param: an existing directory, canonicalised.
@@ -294,6 +332,24 @@ impl Jail {
     pub fn resolve(&self, op: &str, path: &str, write: bool) -> Result<PathBuf, String> {
         if path.contains('\0') {
             return Err(format!("fs.{op}: a path holds no NUL byte"));
+        }
+        // A verified asset is read by the exact path the store gave, checked again now.
+        if !write
+            && matches!(op, "read" | "read_bytes" | "stat" | "exists")
+            && let Some(dir) = &self.ext_project
+            && let Some(spec) = self
+                .asset_views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(Path::new(path))
+                .cloned()
+        {
+            let view =
+                ba_ext::assets::verify_asset_blob(dir, "view", &spec).map_err(|e| e.to_string())?;
+            if view == Path::new(path) {
+                return Ok(view);
+            }
+            return Err(format!("fs.{op}: stale asset view"));
         }
         let bases = self.bases(write);
         if bases.is_empty() {
@@ -502,6 +558,43 @@ impl Jail {
         Ok(full)
     }
 
+    /// The file a command the program calls may replace at `path`: confined as [`Self::write`]
+    /// confines its target, a symbolic link followed to the file it names, and never a file a
+    /// program's write may not stand in for.
+    pub fn destination(&self, op: &str, path: &str) -> Result<PathBuf, CommandError> {
+        let full = self.output(op, path)?;
+        if Some(&full) == self.root.as_ref() {
+            return Err(invalid(format!(
+                "fs.{op} '{path}' names the root itself, not a file under it"
+            )));
+        }
+        Ok(full)
+    }
+
+    /// The file or directory a command the program calls may write at `path`: as
+    /// [`Self::destination`], and the root itself for a command that names its own files in
+    /// the directory it is given.
+    pub fn output(&self, op: &str, path: &str) -> Result<PathBuf, CommandError> {
+        let Some(root) = self.root.as_ref() else {
+            return Err(invalid(format!(
+                "fs.{op} '{path}': no root was given, so fs writes nowhere; pass script.run root (the directory fs writes under; a relative path resolves under it)"
+            )));
+        };
+        let leaves = || {
+            invalid(format!(
+                "fs.{op} '{path}' leaves {} through a symbolic link and is refused",
+                self.bases_text(true)
+            ))
+        };
+        let named = self.resolve(op, path, true).map_err(invalid)?;
+        let full = real_path(&named).ok_or_else(leaves)?;
+        if !full.starts_with(root) {
+            return Err(leaves());
+        }
+        refuse_protected_write(op, path, &full, root)?;
+        Ok(full)
+    }
+
     /// Entries of a directory, sorted, directories ending in '/'.
     pub fn list(&self, path: &str) -> Result<Vec<String>, CommandError> {
         let full = self.resolve("list", path, false).map_err(invalid)?;
@@ -558,8 +651,13 @@ pub trait FileTracking {
     /// Before a tracked write of `path`: keep its state when a restore point needs it. Returns
     /// the journal key to hand to [`Self::after_write`], or None when nothing was kept.
     fn before_write(&mut self, path: &Path) -> Result<Option<PathBuf>, CommandError>;
-    /// After the write, or a failed attempt.
+    /// After the write was made: what the file holds now is the session's.
     fn after_write(&mut self, key: &Path);
+    /// Where the journal is now, for [`Self::abandon_since`].
+    fn position(&self) -> u64;
+    /// The writes announced since `position` failed: a file none of them changed is no
+    /// longer journaled for them, and what it holds is not taken for the session's.
+    fn abandon_since(&mut self, position: u64);
     /// Put back every file written since the run began: restore what it replaced, remove what
     /// it made. Nothing for a run that is not atomic.
     fn rollback(&mut self) -> Result<Restored, CommandError>;
@@ -617,6 +715,14 @@ impl FileTracking for RunFiles {
 
     fn after_write(&mut self, key: &Path) {
         self.journal.after_write(key);
+    }
+
+    fn position(&self) -> u64 {
+        self.journal.next_seq()
+    }
+
+    fn abandon_since(&mut self, position: u64) {
+        self.journal.abandon_since(&self.store, position);
     }
 
     fn rollback(&mut self) -> Result<Restored, CommandError> {

@@ -167,7 +167,7 @@ pub fn state(enabled: bool, compact: bool) -> Value {
     let mut out = Map::new();
     out.insert("enabled".into(), json!(true));
     out.insert("cycles_device".into(), json!(cycles_device));
-    let kernels = blender_sys::cycles_kernels_state();
+    let kernels = super::render::cycles_kernels_state();
     if kernels != "none" {
         out.insert("cycles_kernels".into(), json!(kernels));
     }
@@ -550,14 +550,14 @@ impl Drop for RendererWait {
 /// still distinguishes compilation from real frame work. A failed warm-up
 /// leaves the ordinary render path responsible for reporting device errors.
 pub(super) fn wait_for_kernels() -> Result<(), CommandError> {
-    if blender_sys::cycles_kernels_state() != "compiling" {
+    if super::render::cycles_kernels_state() != "compiling" {
         return Ok(());
     }
     let start = std::time::Instant::now();
     let mut wait = RendererWait::default();
     wait.progress_at(KERNEL_COMPILE, None, start);
     cmd_jobs::stage(KERNEL_COMPILE);
-    while blender_sys::cycles_kernels_state() == "compiling" {
+    while super::render::cycles_kernels_state() == "compiling" {
         if cmd_jobs::is_cancelled() {
             return Err(CommandError::new(
                 ErrorCode::JobCancelled,
@@ -725,28 +725,7 @@ fn slot_request(settings: &Settings) -> (SlotRequest, u64) {
     (request, peak)
 }
 
-/// Clearance already has the Blender fallback in hand. Take the normal
-/// admission path (fair queue, live caps and VRAM reservations), withdrawing
-/// on the first wait rather than blocking a pose edit behind a render.
-/// Ok(None) means admission is disabled or the enclosing command owns it.
-pub(super) fn opportunistic_slot(config: &BaConfig) -> Result<Option<Admission>, AcquireError> {
-    if SCOPE.with(|s| {
-        s.borrow()
-            .as_ref()
-            .is_some_and(|scope| scope.held.is_some())
-    }) {
-        return Ok(None);
-    }
-    let slot = settings(config, true).map(try_admission).transpose();
-    // Even immediate fallback can wait on the admission lock.
-    match &slot {
-        Ok(Some(admission)) => crate::phases::wait(admission.waited, false),
-        Err(AcquireError::Cancelled { waited, .. }) => crate::phases::wait(*waited, false),
-        _ => {}
-    }
-    slot
-}
-
+#[cfg(test)]
 fn try_admission(settings: Settings) -> Result<Admission, AcquireError> {
     let (request, _) = slot_request(&settings);
     // acquire checks cancellation only after an unsuccessful admission.
@@ -765,11 +744,20 @@ fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
         meter.set(Some((WaitKind::Slot, started)));
     }
     let mut waited = false;
-    let result = gpu_slot::acquire(&request, &mut probe, cmd_jobs::is_cancelled, |waiting| {
-        set_waiting(started, Some(note_wait(waiting, &settings)));
-        cmd_jobs::stage("gpu_wait");
-        waited = true;
-    });
+    let acquire = || {
+        gpu_slot::acquire(&request, &mut probe, cmd_jobs::is_cancelled, |waiting| {
+            set_waiting(started, Some(note_wait(waiting, &settings)));
+            cmd_jobs::stage("gpu_wait");
+            waited = true;
+        })
+    };
+    #[cfg(feature = "script")]
+    let result = crate::native_script_ops::outside_budget(acquire);
+    #[cfg(not(feature = "script"))]
+    let result = {
+        let mut acquire = acquire;
+        acquire()
+    };
     if let Some(meter) = &meter {
         meter.set(None);
     }

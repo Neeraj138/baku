@@ -38,16 +38,9 @@ fn peer() {
     assert!(matches!(next(&mut s), Request::Reserve));
     ready(&mut s);
     let Request::Execute(task, _) = next(&mut s) else {
-        panic!("expected patch")
+        panic!("expected exact scene")
     };
-    assert!(matches!(task.scene, Scene::Patch(_)));
-    write_frame(&mut s, &Message::NeedBase).unwrap();
-    let Request::Execute(task, _) = next(&mut s) else {
-        panic!("expected resync")
-    };
-    let Scene::Exact { digest, .. } = task.scene else {
-        panic!("expected exact copy")
-    };
+    let Scene::Exact { digest, .. } = task.scene;
     let path = task.scratch.join(".render.blend");
     assert_eq!(staged_digest(&path).unwrap(), digest);
     let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -98,7 +91,7 @@ fn peer() {
     let Request::Execute(task, _) = next(&mut s) else {
         panic!("expected reusable lane")
     };
-    assert!(matches!(task.scene, Scene::Patch(_)));
+    assert!(matches!(task.scene, Scene::Exact { .. }));
     std::thread::sleep(Duration::from_millis(5));
     write_frame(
         &mut s,
@@ -143,70 +136,66 @@ fn resync_progress_rejection_and_capacity_cross_the_private_protocol() {
         assert!(status.success(), "renderer protocol author: {status}");
         return;
     }
-    blender_sys::shared_engine(|eng| {
-        eng.file_reset(32, 32, 1, 24).unwrap();
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.env("RENDER_PROTOCOL_PEER", "1")
-            .arg(NAME)
-            .arg("--nocapture")
-            .stdout(Stdio::null());
-        let lane = Lane::spawn(cmd, None).unwrap();
-        let mut local = Local::new(&Default::default());
-        local.lane = Some(lane);
-        render_executor::install(Some(Box::new(local)));
-        let mut state = SessionState::new("protocol");
-        state.mirror.acknowledge();
-        let cfg = &mut BaConfig::default();
-        let specs = SpecRegistry::load_all();
-        let handlers = HandlerRegistry::new();
-        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = progress.clone();
-        let job = Arc::new(jobs::JobScope::new(
-            "author",
-            Arc::new(AtomicBool::new(false)),
-            move |e| {
-                seen.lock()
-                    .unwrap()
-                    .push((e.stage, e.frame, e.frames_done, e.total_frames));
-            },
-        ));
-        let run = |state: &mut SessionState, cfg: &mut BaConfig| {
-            handlers.dispatch(
-                "render.frame",
-                &json!({"engine":"BLENDER_EEVEE"}),
-                eng,
-                state,
-                cfg,
-                &specs,
-            )
-        };
-        let err = jobs::with_job_scope(job, || run(&mut state, cfg)).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
-        assert!(state.mirror.active());
-        assert_eq!(
-            *progress.lock().unwrap(),
-            [("cache_hit".into(), 5, 1, 2), ("render".into(), 2, 2, 2)]
-        );
-        assert!(!state.scratch_dir.join(".render.blend").exists());
-        let receipt = run(&mut state, cfg).unwrap();
-        assert_eq!(receipt["device"], "fake");
-        assert_eq!(receipt["queue_wait_ms"], 1.0);
-        assert_eq!(receipt["exec_ms"], 2.0);
-        let elapsed = receipt["elapsed_ms"].as_f64().unwrap();
-        assert!((elapsed - receipt["eval_ms"].as_f64().unwrap() - 3.0).abs() < 0.01);
-        let err = run(&mut state, cfg).unwrap_err();
-        assert_eq!(err.code, ErrorCode::SessionCapacity, "{err:?}");
-        assert!(err.code.is_retryable());
-        assert!(!state.mirror.active());
-        assert!(
-            render_executor::probe(cfg)
-                .unwrap_err()
-                .message
-                .contains("unexpected reservation")
-        );
-        assert!(gpu::state(true, false)["worker_pid"].is_null());
-        render_executor::install(None);
-    });
+    let mut eng = NativeEngine::new().unwrap();
+    eng.file_reset(32, 32, 1, 24).unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.env("RENDER_PROTOCOL_PEER", "1")
+        .arg(NAME)
+        .arg("--nocapture")
+        .stdout(Stdio::null());
+    let lane = Lane::spawn(cmd, None).unwrap();
+    let mut local = Local::new(&Default::default());
+    local.lane = Some(lane);
+    render_executor::install(Some(Box::new(local)));
+    let mut state = SessionState::new("protocol");
+    let cfg = &mut BaConfig::default();
+    let specs = SpecRegistry::load_all();
+    let handlers = HandlerRegistry::new();
+    let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = progress.clone();
+    let job = Arc::new(jobs::JobScope::new(
+        "author",
+        Arc::new(AtomicBool::new(false)),
+        move |e| {
+            seen.lock()
+                .unwrap()
+                .push((e.stage, e.frame, e.frames_done, e.total_frames));
+        },
+    ));
+    let mut run = |state: &mut SessionState, cfg: &mut BaConfig| {
+        handlers.dispatch(
+            "render.frame",
+            &json!({"engine":"BLENDER_EEVEE"}),
+            &mut eng,
+            state,
+            cfg,
+            &specs,
+        )
+    };
+    let err = jobs::with_job_scope(job, || run(&mut state, cfg)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
+    assert_eq!(
+        *progress.lock().unwrap(),
+        [("cache_hit".into(), 5, 1, 2), ("render".into(), 2, 2, 2)]
+    );
+    assert!(!state.scratch_dir.join(".render.blend").exists());
+    let receipt = run(&mut state, cfg).unwrap();
+    assert_eq!(receipt["device"], "fake");
+    assert_eq!(receipt["queue_wait_ms"], 1.0);
+    assert_eq!(receipt["exec_ms"], 2.0);
+    let elapsed = receipt["elapsed_ms"].as_f64().unwrap();
+    assert!((elapsed - receipt["eval_ms"].as_f64().unwrap() - 3.0).abs() < 0.01);
+    let err = run(&mut state, cfg).unwrap_err();
+    assert_eq!(err.code, ErrorCode::SessionCapacity, "{err:?}");
+    assert!(err.code.is_retryable());
+    assert!(
+        render_executor::probe(cfg)
+            .unwrap_err()
+            .message
+            .contains("unexpected reservation")
+    );
+    assert!(gpu::state(true, false)["worker_pid"].is_null());
+    render_executor::install(None);
 }
 
 /// A live lane is silent from Blender's side while it reserves, waits behind
@@ -810,7 +799,8 @@ fn cancelled_publisher_rolls_back_before_returning_to_author() {
 #[test]
 fn metal_watchdog_failure_retires_wedged_renderer_immediately() {
     const ROLE: &str = "RENDER_WATCHDOG_RETIRE_ROLE";
-    const NAME: &str = "renderer::tests::metal_watchdog_failure_retires_wedged_renderer_immediately";
+    const NAME: &str =
+        "renderer::tests::metal_watchdog_failure_retires_wedged_renderer_immediately";
     match std::env::var(ROLE).as_deref() {
         Ok("peer") => {
             let mut s = inherited().unwrap();
@@ -872,7 +862,220 @@ fn metal_watchdog_failure_retires_wedged_renderer_immediately() {
                 .env(ROLE, "author")
                 .status()
                 .unwrap();
-            assert!(status.success(), "metal watchdog retire test failed: {status}");
+            assert!(
+                status.success(),
+                "metal watchdog retire test failed: {status}"
+            );
         }
     }
+}
+
+#[test]
+fn gpu_info_json_and_probe_info_match_session_schema() {
+    let cpu = NativeEngine::init_default(false).unwrap();
+    let cpu_info: Value = serde_json::from_str(&cpu.gpu_info_json().unwrap()).unwrap();
+    assert_eq!(cpu_info["enabled"], false);
+    assert_eq!(cpu_info["backend"], "NONE");
+
+    let gpu_eng = NativeEngine::init_default(true).unwrap();
+    let gpu_info: Value = serde_json::from_str(&gpu_eng.gpu_info_json().unwrap()).unwrap();
+    assert_eq!(gpu_info["enabled"], true);
+    assert_eq!(gpu_info["backend"], "lazy");
+
+    let probe = WorkerProbe {
+        device: "METAL".into(),
+        version: "ba-cycles-worker BSG1 Cycles 5.3.0".into(),
+        renderer: Some("Apple M5 Max (GPU - 40 cores)".into()),
+        vendor: Some("Apple".into()),
+    };
+    let merged = build_gpu_info(&gpu_eng, &probe).unwrap();
+    assert_eq!(merged["enabled"], true);
+    assert_eq!(merged["backend"], "METAL");
+    assert_eq!(merged["renderer"], "Apple M5 Max (GPU - 40 cores)");
+    assert_eq!(merged["vendor"], "Apple");
+    assert_eq!(merged["version"], "ba-cycles-worker BSG1 Cycles 5.3.0");
+
+    // Verify all required gpu fields in session.info / session.ping specs are covered.
+    let specs = SpecRegistry::load_all();
+    let mut state = merged.clone();
+    state["cycles_device"] = json!("METAL");
+    for cmd in ["session.ping", "session.info"] {
+        let schema = &specs.get(cmd).unwrap().result_schema["properties"]["gpu"];
+        for req in schema["required"].as_array().unwrap() {
+            let key = req.as_str().unwrap();
+            assert!(
+                !state[key].is_null(),
+                "{cmd} gpu required field '{key}' missing from {state}"
+            );
+        }
+        assert!(state["backend"].is_string());
+    }
+}
+
+#[cfg(unix)]
+fn platform_gpu() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "METAL"
+    } else {
+        "OPTIX"
+    }
+}
+
+#[test]
+fn probe_candidates_match_supported_gpu_backends() {
+    let expected = if cfg!(target_os = "macos") {
+        vec!["METAL"]
+    } else {
+        vec!["OPTIX", "CUDA"]
+    };
+    for req in ["AUTO", "CPU", "", "auto", "cpu"] {
+        assert_eq!(probe_candidates(req), expected, "{req}");
+    }
+    assert!(probe_candidates("HIP").is_empty());
+    assert!(probe_candidates("ONEAPI").is_empty());
+    if cfg!(target_os = "macos") {
+        assert!(probe_candidates("OPTIX").is_empty());
+        assert!(probe_candidates("CUDA").is_empty());
+    } else {
+        assert!(probe_candidates("METAL").is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_worker_rejects_missing_or_unusable_gpu_and_parses_device() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("ba-probe-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Missing executable -> InvalidState.
+    let err = probe_worker_for_device(&dir.join("missing"), "AUTO").unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+
+    let write_script = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+
+    // Missing 'serve' feature -> InvalidState.
+    let no_serve = write_script(
+        "no-serve",
+        "echo 'ba-cycles-worker 5.3.0'\necho 'features=aovs,bake'",
+    );
+    let err = probe_worker_for_device(&no_serve, "AUTO").unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+
+    // Unsupported backends (HIP, ONEAPI) are refused without spawning the worker.
+    let marker = dir.join("invoked");
+    let spy = write_script("spy", &format!("touch '{}'\nexit 1", marker.display()));
+    for unsupported in ["HIP", "ONEAPI"] {
+        let err = probe_worker_for_device(&spy, unsupported).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState, "{unsupported}: {err:?}");
+        assert!(!marker.exists(), "{unsupported} must not spawn worker");
+    }
+
+    // No usable GPU device -> InvalidState for both AUTO and CPU (never starts
+    // the GPU replica on a host without a GPU).
+    let no_gpu = write_script(
+        "no-gpu",
+        r#"if [ "$1" = "--version" ]; then
+  echo 'ba-cycles-worker 5.3.0'
+  echo 'features=serve'
+  exit 0
+fi
+if [ "$4" = "CPU" ]; then
+  echo 'device=Fake CPU id=CPU' >&2
+  exit 0
+fi
+echo "ba-cycles-worker: requested device unavailable: $4" >&2
+exit 1"#,
+    );
+    for req in ["AUTO", "CPU"] {
+        let err = probe_worker_for_device(&no_gpu, req).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState, "{req}: {err:?}");
+    }
+
+    // Usable GPU device -> parsed renderer, vendor, version; CPU startup still
+    // reports the real GPU backend rather than backend="CPU".
+    let gpu = write_script(
+        "ok-gpu",
+        r#"if [ "$1" = "--version" ]; then
+  echo 'ba-cycles-worker BSG1 Cycles 5.3.0'
+  echo 'features=aovs,serve'
+  exit 0
+fi
+if [ "$4" = "METAL" ]; then
+  echo 'device=Apple M5 Max (GPU - 40 cores) id=METAL_0' >&2
+else
+  echo "device=NVIDIA RTX 5090 id=${4}_0" >&2
+fi"#,
+    );
+    let backend = platform_gpu();
+    let found = probe_worker_for_device(&gpu, backend).unwrap();
+    assert_eq!(found.device, backend);
+    assert_eq!(found.version, "ba-cycles-worker BSG1 Cycles 5.3.0");
+    if cfg!(target_os = "macos") {
+        assert_eq!(found.vendor.as_deref(), Some("Apple"));
+        assert_eq!(
+            found.renderer.as_deref(),
+            Some("Apple M5 Max (GPU - 40 cores)")
+        );
+    } else {
+        assert_eq!(found.vendor.as_deref(), Some("NVIDIA"));
+        assert_eq!(found.renderer.as_deref(), Some("NVIDIA RTX 5090"));
+    }
+
+    let cpu_probe = probe_worker_for_device(&gpu, "CPU").unwrap();
+    assert_eq!(cpu_probe.device, backend);
+    let engine = NativeEngine::init_default(true).unwrap();
+    let info = build_gpu_info(&engine, &cpu_probe).unwrap();
+    assert_eq!(info["enabled"], true);
+    assert_eq!(info["backend"], backend);
+    assert_ne!(info["backend"], "CPU");
+
+    // Replica::set_device probes the worker for non-CPU devices, refuses with
+    // InvalidState leaving config untouched on failure, and skips probing for CPU.
+    let make_replica = |session: &str, worker: std::path::PathBuf, initial: &str| Replica {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        external: None,
+        worker,
+        engine: NativeEngine::init_default(true).unwrap(),
+        commands: HandlerRegistry::new(),
+        specs: SpecRegistry::load_all(),
+        state: SessionState::new(session),
+        config: BaConfig {
+            cycles_device: initial.to_owned(),
+            ..Default::default()
+        },
+        revision: None,
+        changed: None,
+        render_data: None,
+        pressure_read: Instant::now(),
+        identity: json!({}),
+    };
+
+    let mut failing = make_replica("set-device-failing", no_gpu.clone(), "CPU");
+    let err = failing.set_device(backend).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+    assert_eq!(failing.config.cycles_device, "CPU");
+    let err = failing.set_device("HIP").unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+    assert_eq!(failing.config.cycles_device, "CPU");
+    drop(failing);
+
+    let mut spy_replica = make_replica("set-device-cpu", spy, backend);
+    spy_replica.set_device("CPU").unwrap();
+    assert_eq!(spy_replica.config.cycles_device, "CPU");
+    assert!(!marker.exists(), "set_device(CPU) must not spawn worker");
+    drop(spy_replica);
+
+    let mut working = make_replica("set-device-working", gpu, "CPU");
+    working.set_device(backend).unwrap();
+    assert_eq!(working.config.cycles_device, backend);
+    drop(working);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

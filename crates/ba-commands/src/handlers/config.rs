@@ -18,7 +18,7 @@
 //! machine's settings. The file is replaced atomically with mode 0600. Environment
 //! overrides (`BAKU_*`) win over the file and are listed by `config.get`.
 
-use crate::{CommandContext, HandlerRegistry};
+use crate::CommandContext;
 use ba_protocol::platform::OwnerOnly;
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::{Value, json};
@@ -580,21 +580,6 @@ fn reset_keys(cfg: &mut BaConfig, keys: Option<&[String]>) -> Result<(), Command
     Ok(())
 }
 
-fn persist_outcome(
-    cfg: &BaConfig,
-    persist: bool,
-    set: &[&str],
-    remove: &[&str],
-) -> (bool, Option<PathBuf>, Option<u64>, Option<String>) {
-    if !persist {
-        return (false, None, None, None);
-    }
-    match persist_config(cfg, set, remove) {
-        Ok((path, bytes)) => (true, Some(path), Some(bytes), None),
-        Err(err) => (false, None, None, Some(err)),
-    }
-}
-
 /// What identifies one version of the config file: missing, or its modification time, size and
 /// inode.
 type Stamp = Option<(std::time::SystemTime, u64, u64)>;
@@ -713,7 +698,7 @@ pub fn live_config() -> Option<(u64, BaConfig)> {
 }
 
 /// config.set's keys in live config: session-only without persist, the file's once persisted.
-fn live_set(updates: &BTreeMap<String, Value>, persisted: bool, config: &BaConfig) {
+pub fn live_set(updates: &BTreeMap<String, Value>, persisted: bool, config: &BaConfig) {
     let mut guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(live) = guard.as_mut() else {
         return;
@@ -776,10 +761,6 @@ pub fn restore_session_overrides(mut overrides: BTreeMap<String, Value>) -> Resu
     Ok(())
 }
 
-fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
-    Ok(get_result(ctx.config))
-}
-
 // The host-only activation bit travels between the editor and its trusted
 // local replica. It isn't a session setting or part of the command schemas.
 fn public_config(config: &BaConfig) -> Value {
@@ -815,84 +796,6 @@ pub fn get_result(config: &BaConfig) -> Value {
     })
 }
 
-fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let updates = parse_updates(params)?;
-    if updates.is_empty() {
-        return Err(
-            CommandError::new(ErrorCode::ValidationError, "config.set received no keys").with_hint(
-                format!(
-                    "Pass each key as a parameter, e.g. {{\"gpu_slots\": 4}}; keys: {}",
-                    KEYS.join(", ")
-                ),
-            ),
-        );
-    }
-    let persist = params.get("persist").and_then(Value::as_bool) == Some(true);
-    let apply_engine = params
-        .get("apply_engine")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    let mut next = ctx.config.clone();
-    for (key, value) in &updates {
-        apply_update(&mut next, key, value)?;
-    }
-    // A GPU-free session stays on the CPU: a GPU device is only stored as the preference for
-    // GPU sessions (querying CUDA/OptiX devices would already open the GPU).
-    let gpu_device_in_gpu_free = !ctx.engine.gpu_enabled() && next.cycles_device != "CPU";
-    // A machine-wide backend must be verified on the device before
-    // publication, even when it was already stored as a session preference.
-    let publish_backend = persist
-        && updates.contains_key("cycles_device")
-        && !matches!(next.cycles_device.as_str(), "AUTO" | "CPU");
-    if publish_backend
-        && (!apply_engine || (gpu_device_in_gpu_free && !crate::render_executor::enabled()))
-    {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "Cannot persist an unverified Cycles backend",
-        )
-        .with_hint(
-            "Use an initialized GPU renderer with apply_engine:true, or persist AUTO or CPU.",
-        ));
-    }
-    if apply_engine
-        && (publish_backend || next.cycles_device != ctx.config.cycles_device)
-        && crate::render_executor::enabled()
-    {
-        crate::render_executor::configure(&next)?;
-    } else if apply_engine
-        && !gpu_device_in_gpu_free
-        && next.cycles_device != ctx.config.cycles_device
-    {
-        super::render::activate_cycles_device(ctx.engine, &next.cycles_device).map_err(|e| {
-            CommandError::new(
-                ErrorCode::BlenderError,
-                format!(
-                    "Cycles device '{}' was rejected: {}",
-                    next.cycles_device, e.message
-                ),
-            )
-            .with_hint("Use AUTO or CPU when this machine has no GPU for that backend, or pass apply_engine: false to store the preference without touching this session.")
-        })?;
-    }
-    if *ctx.config != next {
-        ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
-    }
-    *ctx.config = next;
-    let set: Vec<&str> = updates.keys().map(String::as_str).collect();
-    let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist, &set, &[]);
-    live_set(&updates, persisted, ctx.config);
-    Ok(json!({
-        "config": public_config(ctx.config),
-        "updated": updates.keys().collect::<Vec<_>>(),
-        "persisted": persisted,
-        "path": path,
-        "bytes": bytes,
-        "persist_error": persist_error,
-    }))
-}
-
 /// True for the commands this module owns.
 pub fn is_control(cmd: &str) -> bool {
     matches!(cmd, "config.get" | "config.set")
@@ -913,16 +816,8 @@ pub fn control(
     let mut params = admitted.params().clone();
     crate::expand_path_params(cmd, &mut params, "")
         .expect("config paths never resolve against a .blend");
-    Some(match cmd {
-        "config.get" => handle_get(ctx, &params),
-        "config.set" => handle_set(ctx, &params),
-        _ => unreachable!(),
-    })
-}
-
-pub fn register(reg: &mut HandlerRegistry) {
-    reg.register("config.get", handle_get);
-    reg.register("config.set", handle_set);
+    let handler = crate::HandlerRegistry::shared().handler(cmd)?;
+    Some(handler(ctx, &params))
 }
 
 #[cfg(test)]
@@ -1404,6 +1299,81 @@ mod tests {
         assert!(
             restore_session_overrides(BTreeMap::from([("bogus".to_string(), json!(1))])).is_err()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn config_set_reaches_the_daemons_live_config() {
+        // LIVE is process-global: a daemon of this test's own.
+        const CHILD: &str = "BAKU_LIVE_SET_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "handlers::config::tests::config_set_reaches_the_daemons_live_config",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = temp_dir("live-set");
+        let file = dir.join("config.json");
+        let _global = ConfigPathOverride::set(Some(file.clone()));
+        let (mut config, _) = live_start(BTreeMap::new());
+
+        let reg = crate::HandlerRegistry::new();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let names = reg.names();
+        let scene = ba_core::dom::ResetSpec::default().encode().unwrap();
+        let mut engine = crate::NativeEngine::from_bytes(&scene).unwrap();
+        let mut state = crate::SessionState::new(format!("live-set-{}", std::process::id()));
+        let mut set = |config: &mut BaConfig, params: Value| {
+            let admitted = reg.admit("config.set", &params, &specs).unwrap();
+            let mut ctx = CommandContext {
+                engine: &mut engine,
+                state: &mut state,
+                config,
+                registry: &specs,
+                registered_commands: &names,
+            };
+            control(&admitted, &mut ctx)
+                .expect("a config command")
+                .unwrap()
+        };
+
+        // Without persist the key is this session's: the file is not written.
+        let result = set(&mut config, json!({"log_level": "debug"}));
+        assert_eq!(result["persisted"], false);
+        assert!(!file.exists());
+        assert_eq!(
+            session_overrides(),
+            BTreeMap::from([("log_level".to_string(), json!("debug"))])
+        );
+        let (generation, live) = live_config().unwrap();
+        assert_eq!(live.log_level, "debug");
+
+        // Another session persists other keys: they arrive, and this session's key stays.
+        fs::write(&file, r#"{"log_level": "warn", "gpu_slots": 7}"#).unwrap();
+        let (reloaded, live) = live_config().unwrap();
+        assert!(reloaded > generation);
+        assert_eq!((live.gpu_slots, live.log_level.as_str()), (7, "debug"));
+        config = live;
+
+        // With persist the keys are the file's: no session override is left, and the write
+        // itself is not re-read as a change.
+        let result = set(
+            &mut config,
+            json!({"log_level": "info", "gpu_slots": 5, "persist": true}),
+        );
+        assert_eq!(result["persisted"], true);
+        assert_eq!(result["path"], json!(file));
+        assert!(session_overrides().is_empty());
+        let written: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written, json!({"log_level": "info", "gpu_slots": 5}));
+        let (after, live) = live_config().unwrap();
+        assert_eq!(after, reloaded);
+        assert_eq!((live.gpu_slots, live.log_level.as_str()), (5, "info"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

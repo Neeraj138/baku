@@ -7,7 +7,7 @@
 use super::support::{bool_param, i64_param, invalid_state, validation};
 use super::{NativeCommandContext, NativeRegistry};
 use crate::handlers::config::{
-    KEYS, apply_update, config_path, get_result, parse_updates, persist_keys_to,
+    KEYS, apply_update, config_path, get_result, live_set, parse_updates, persist_keys_to,
 };
 use ba_protocol::{BaConfig, CommandError};
 use serde_json::{Value, json};
@@ -41,16 +41,22 @@ fn admitted_integer(holder: &Value, key: &str) -> Option<Value> {
         .map(Value::from)
 }
 
+/// What a config.set did: the keys it set, whether they reached the file, and its result.
+struct Outcome {
+    updates: std::collections::BTreeMap<String, Value>,
+    persisted: bool,
+    result: Value,
+}
+
 /// config.set against the configuration file at `file`.
 ///
 /// The keys change in this session's configuration, and in the file with persist. The
-/// daemon's record of the keys a session set without persist is not this module's to write, so
-/// nothing here re-reads or rewrites it.
+/// daemon's live configuration follows in [`handle_set`].
 fn set(
     ctx: &mut NativeCommandContext<'_>,
     params: &Value,
     file: &Path,
-) -> Result<Value, CommandError> {
+) -> Result<Outcome, CommandError> {
     let mut updates = parse_updates(params)?;
     // An integral float is an integer to admission, so it is one to the key it sets.
     for (key, value) in &mut updates {
@@ -85,12 +91,14 @@ fn set(
     for (key, value) in &updates {
         apply_update(&mut next, key, value)?;
     }
-    // A machine-wide backend must be verified on its device before publication. This session
-    // runs no renderer to verify it on, whatever apply_engine asks for.
-    if persist
+    let executor = crate::render_executor::enabled();
+    let changed = next.cycles_device != ctx.config.cycles_device;
+    // A machine-wide backend must be verified on its device before publication, and only a
+    // renderer can verify it: this session's own engine opens no device.
+    let publish_backend = persist
         && updates.contains_key("cycles_device")
-        && !matches!(next.cycles_device.as_str(), "AUTO" | "CPU")
-    {
+        && !matches!(next.cycles_device.as_str(), "AUTO" | "CPU");
+    if publish_backend && !(apply_engine && executor) {
         let hint = if apply_engine && ctx.engine.gpu_enabled() {
             "This session has no running GPU renderer to verify cycles_device on (apply_engine): persist AUTO or CPU, or set the backend without persist."
         } else {
@@ -98,10 +106,16 @@ fn set(
         };
         return Err(invalid_state("Cannot persist an unverified Cycles backend").with_hint(hint));
     }
-    if apply_engine && next.cycles_device != ctx.config.cycles_device {
+    // The renderer says whether it has the device before anything is changed, stored or
+    // published: a device it rejects leaves the session, the file and the live record alone.
+    if apply_engine && executor && (publish_backend || changed) {
+        crate::render_executor::configure(&next)?;
+    }
+    if apply_engine && changed {
         // A renderer this session started runs on the device it resolved at its start: the
         // next render starts one on the device set here.
         ctx.engine.stop_renderer();
+        crate::handlers::render::clear_last_cycles_device();
     }
     if *ctx.config != next {
         ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
@@ -117,18 +131,27 @@ fn set(
     } else {
         (false, None, None, None)
     };
-    Ok(json!({
+    let result = json!({
         "config": public_config(ctx.config),
         "updated": updates.keys().collect::<Vec<_>>(),
         "persisted": persisted,
         "path": path,
         "bytes": bytes,
         "persist_error": persist_error,
-    }))
+    });
+    Ok(Outcome {
+        updates,
+        persisted,
+        result,
+    })
 }
 
 fn handle_set(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    set(ctx, params, &config_path())
+    let outcome = set(ctx, params, &config_path())?;
+    // The daemon's live configuration: a key set without persist stays this session's over
+    // later changes of the file, a persisted one is the file's from now on.
+    live_set(&outcome.updates, outcome.persisted, ctx.config);
+    Ok(outcome.result)
 }
 
 pub fn register(reg: &mut NativeRegistry) {
@@ -159,7 +182,7 @@ mod tests {
             registry: &h.specs,
             registered_commands: &names,
         };
-        let result = set(&mut ctx, &params, file)?;
+        let result = set(&mut ctx, &params, file)?.result;
         check_result(&h.specs, "config.set", &result).expect("config.set result");
         Ok(result)
     }
@@ -269,7 +292,7 @@ mod tests {
                 registry: &h.specs,
                 registered_commands: &names,
             };
-            set(&mut ctx, &params, &file)
+            set(&mut ctx, &params, &file).map(|outcome| outcome.result)
         };
         let host = ctx_call(json!({"parked_ttl_secs": 5})).expect_err("host policy");
         assert_eq!(host.code, ErrorCode::ValidationError);
@@ -336,6 +359,21 @@ mod tests {
     }
     #[test]
     fn a_changed_cycles_device_is_the_one_the_session_reports() {
+        // LAST_CYCLES_DEVICE is process-global; run in a child process so parallel render tests
+        // cannot pin a resolved device across this test's apply_engine: false assertion.
+        const CHILD: &str = "BAKU_CONFIG_DEVICE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "native_core_ops::config::tests::a_changed_cycles_device_is_the_one_the_session_reports",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
         let mut h = Harness::empty();
         h.engine = ba_core::dom::NativeEngine::init_default(true).expect("engine");
         for (device, apply_engine) in [("OPTIX", true), ("METAL", false), ("CPU", true)] {
@@ -384,7 +422,7 @@ mod tests {
             registry: &h.specs,
             registered_commands: &names,
         };
-        let result = set(&mut ctx, &params, file)?;
+        let result = set(&mut ctx, &params, file)?.result;
         check_result(&h.specs, "config.set", &result).expect("config.set result");
         Ok(result)
     }
@@ -419,5 +457,105 @@ mod tests {
             );
             assert_eq!(set.unwrap()["persisted"], true, "{device}");
         }
+    }
+    /// A renderer that verifies a device by name and records what it was asked.
+    struct Verifier {
+        asked: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl crate::render_executor::RenderExecutor for Verifier {
+        fn reserve(&mut self, _config: &BaConfig) -> Result<bool, CommandError> {
+            Ok(true)
+        }
+        fn configure(&mut self, device: &str) -> Result<(), CommandError> {
+            self.asked.borrow_mut().push(device.to_string());
+            if device == "OPTIX" {
+                return Err(invalid_state("no OptiX device on this machine"));
+            }
+            Ok(())
+        }
+        fn execute(
+            &mut self,
+            _task: crate::render_executor::Task,
+        ) -> Result<crate::render_executor::Outcome, CommandError> {
+            Err(invalid_state("this renderer only verifies devices"))
+        }
+        fn tick(&mut self) {}
+        fn identity(&self) -> Option<Value> {
+            None
+        }
+    }
+
+    /// Takes the renderer off this thread again however the test ends.
+    struct Installed;
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            crate::render_executor::install(None);
+        }
+    }
+
+    #[test]
+    fn a_device_is_verified_on_the_renderer_before_anything_changes() {
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        crate::render_executor::install(Some(Box::new(Verifier {
+            asked: std::rc::Rc::clone(&asked),
+        })));
+        let _installed = Installed;
+        let mut h = Harness::empty();
+        let file = h.dir.path().join("config.json");
+        let before = h.config.clone();
+        let generation = h.state.producer_generation;
+
+        // A device the renderer rejects changes nothing: not the session, not the file.
+        for persist in [false, true] {
+            let error = set_in(
+                &mut h,
+                json!({"cycles_device": "OPTIX", "gpu_slots": 7, "persist": persist}),
+                &file,
+            )
+            .expect_err("rejected device");
+            assert_eq!(error.message, "no OptiX device on this machine");
+            assert_eq!(h.config, before);
+            assert_eq!(h.state.producer_generation, generation);
+            assert!(!file.exists());
+        }
+        assert_eq!(*asked.borrow(), ["OPTIX", "OPTIX"]);
+
+        // One it accepts is applied, and with persist published: it was verified once.
+        asked.borrow_mut().clear();
+        let result = set_in(
+            &mut h,
+            json!({"cycles_device": "METAL", "persist": true}),
+            &file,
+        )
+        .unwrap();
+        assert_eq!(result["persisted"], true);
+        assert_eq!(h.config.cycles_device, "METAL");
+        assert_eq!(*asked.borrow(), ["METAL"]);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written, json!({"cycles_device": "METAL"}));
+
+        // A stored preference is not the renderer's business, and without apply_engine a
+        // backend is not verified, so it is not published either.
+        asked.borrow_mut().clear();
+        set_in(
+            &mut h,
+            json!({"cycles_device": "CUDA", "apply_engine": false}),
+            &file,
+        )
+        .unwrap();
+        let unverified = set_in(
+            &mut h,
+            json!({"cycles_device": "CUDA", "apply_engine": false, "persist": true}),
+            &file,
+        )
+        .expect_err("unverified backend");
+        assert_eq!(
+            unverified.message,
+            "Cannot persist an unverified Cycles backend"
+        );
+        assert!(asked.borrow().is_empty());
     }
 }

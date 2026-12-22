@@ -6,6 +6,113 @@ use serde_json::{Value, json};
 
 const MAX_CHILD_NAME: usize = 63;
 
+const IDP_STRING: i64 = 0;
+const IDP_INT: i64 = 1;
+const IDP_FLOAT: i64 = 2;
+const IDP_GROUP: i64 = 6;
+const IDP_DOUBLE: i64 = 8;
+const IDP_BOOLEAN: i64 = 10;
+/// The subtype of a UTF-8 string property.
+const IDP_STRING_UTF8: i64 = 1;
+
+/// The group `name` among the system properties of an ID: where Blender 5 and the renderer
+/// read an add-on's settings before they look at the ID's custom properties.
+fn system_group<'a>(id: Record<'a>, name: &str) -> Option<Record<'a>> {
+    id.follow("id.system_properties")
+        .filter(|root| root.ty() == "IDProperty" && root.int("type") == IDP_GROUP)?
+        .list("data.group")
+        .find(|p| p.ty() == "IDProperty" && p.int("type") == IDP_GROUP && p.string("name") == name)
+}
+
+fn group_member<'a>(group: Record<'a>, name: &str) -> Option<Record<'a>> {
+    group
+        .list("data.group")
+        .find(|p| p.ty() == "IDProperty" && p.string("name") == name)
+}
+
+/// A number, boolean or string member of a property group as JSON. A double spans the two
+/// value words.
+fn member_json(item: Record<'_>) -> Option<Value> {
+    match item.int("type") {
+        IDP_INT | IDP_BOOLEAN => Some(json!(item.int("data.val"))),
+        IDP_FLOAT => {
+            let value = f64::from(item.float("data.val"));
+            value.is_finite().then(|| json!(value))
+        }
+        IDP_DOUBLE => {
+            let low = item.field("data.val")?.bytes();
+            let high = item.field("data.val2")?.bytes();
+            let bytes: [u8; 8] = [low, high].concat().try_into().ok()?;
+            let value = f64::from_bits(item.header().endian.u64(bytes));
+            value.is_finite().then(|| json!(value))
+        }
+        IDP_STRING => {
+            let bytes = item.data("data.pointer")?;
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            std::str::from_utf8(&bytes[..end])
+                .ok()
+                .map(|text| json!(text))
+        }
+        _ => None,
+    }
+}
+
+/// What a property group member is set to.
+enum Stored<'a> {
+    Int(i32),
+    Bool(bool),
+    Float(f32),
+    Double(f64),
+    Text(&'a str),
+}
+
+impl Stored<'_> {
+    fn ty(&self) -> i64 {
+        match self {
+            Self::Int(_) => IDP_INT,
+            Self::Bool(_) => IDP_BOOLEAN,
+            Self::Float(_) => IDP_FLOAT,
+            Self::Double(_) => IDP_DOUBLE,
+            Self::Text(_) => IDP_STRING,
+        }
+    }
+}
+
+/// `value` as a member of type `existing` holds it, when that type can: a boolean stays a
+/// boolean and a float a float. Otherwise, and for a new member, the type the value has.
+fn stored<'a>(value: &'a Value, existing: Option<i64>, what: &str) -> Result<Stored<'a>> {
+    let whole = value
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .or_else(|| value.as_bool().map(i32::from));
+    Ok(match (existing, value) {
+        (Some(IDP_BOOLEAN), _) if matches!(whole, Some(0 | 1)) => Stored::Bool(whole == Some(1)),
+        (Some(IDP_INT), _) if whole.is_some() => Stored::Int(whole.unwrap_or_default()),
+        (Some(IDP_FLOAT), Value::Number(n))
+            if n.as_f64().is_some_and(|f| (f as f32).is_finite()) =>
+        {
+            Stored::Float(n.as_f64().unwrap_or_default() as f32)
+        }
+        (Some(IDP_DOUBLE), Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => {
+            Stored::Double(n.as_f64().unwrap_or_default())
+        }
+        (_, Value::Bool(flag)) => Stored::Bool(*flag),
+        (_, Value::Number(n)) => match value.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(n) => Stored::Int(n),
+            None => Stored::Double(
+                n.as_f64()
+                    .filter(|f| f.is_finite())
+                    .ok_or_else(|| ShimError::value(format!("{what} expects a finite number")))?,
+            ),
+        },
+        (_, Value::String(text)) if !text.contains('\0') => Stored::Text(text),
+        _ => {
+            return Err(ShimError::value(format!(
+                "{what} expects a number, a boolean or a string"
+            )));
+        }
+    })
+}
 fn escape_rna_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
@@ -118,10 +225,67 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "render.pixel_aspect_y") => Number("r.yasp", 1., 200.),
         ("Scene", "render.engine") => Text("r.engine"),
         ("Scene", "render.filepath") => Text("r.pic"),
+        ("Scene", "render.film_transparent") => Bit("r.alphamode", 1),
+        ("Scene", "render.use_border") => Bit("r.mode", 1 << 9),
+        ("Scene", "render.use_crop_to_border") => Bit("r.mode", 1 << 11),
+        ("Scene", "render.use_motion_blur") => Bit("r.mode", 1 << 14),
+        ("Scene", "render.use_simplify") => Bit("r.mode", 1 << 24),
+        ("Scene", "render.use_persistent_data") => Bit("r.mode", 1 << 26),
+        ("Scene", "render.use_sequencer") => Bit("r.scemode", 1 << 0),
+        ("Scene", "render.use_file_extension") => Bit("r.scemode", 1 << 4),
+        ("Scene", "render.use_compositing") => Bit("r.scemode", 1 << 6),
+        ("Scene", "render.use_multiview") => Bit("r.scemode", 1 << 21),
+        ("Scene", "render.use_stamp") => Bit("r.stamp", 1 << 6),
+        ("Scene", "render.border_min_x") => Number("r.border.xmin", 0.0, 1.0),
+        ("Scene", "render.border_max_x") => Number("r.border.xmax", 0.0, 1.0),
+        ("Scene", "render.border_min_y") => Number("r.border.ymin", 0.0, 1.0),
+        ("Scene", "render.border_max_y") => Number("r.border.ymax", 0.0, 1.0),
+        ("Scene", "render.frame_map_old") => Int("r.framapto", 1, 900),
+        ("Scene", "render.frame_map_new") => Int("r.images", 1, 900),
+        ("Scene", "render.image_settings.file_format") => Enum(
+            "r.im_format.imtype",
+            &[
+                ("TARGA", 0),
+                ("IRIS", 1),
+                ("JPEG", 4),
+                ("TARGA_RAW", 14),
+                ("PNG", 17),
+                ("BMP", 20),
+                ("HDR", 21),
+                ("TIFF", 22),
+                ("OPEN_EXR", 23),
+                ("FFMPEG", 24),
+                ("CINEON", 26),
+                ("DPX", 27),
+                ("OPEN_EXR_MULTILAYER", 28),
+                ("JPEG2000", 30),
+                ("WEBP", 35),
+            ],
+        ),
+        ("Scene", "render.image_settings.color_mode") => {
+            Enum("r.im_format.planes", &[("BW", 8), ("RGB", 24), ("RGBA", 32)])
+        }
+        ("Scene", "render.image_settings.color_depth") => Enum(
+            "r.im_format.depth",
+            &[
+                ("8", 1 << 1),
+                ("10", 1 << 2),
+                ("12", 1 << 3),
+                ("16", 1 << 4),
+                ("32", 1 << 6),
+            ],
+        ),
+        ("Scene", "render.image_settings.quality") => Int("r.im_format.quality", 0, 100),
+        ("Scene", "render.image_settings.compression") => Int("r.im_format.compress", 0, 100),
+        ("Scene", "render.dither_intensity") if record.field("r.dither_intensity").is_some() => {
+            Number("r.dither_intensity", 0.0, 2.0)
+        }
         ("Scene", "eevee.taa_render_samples") => Int("eevee.taa_render_samples", 1, 16777216),
         ("Scene", "view_settings.exposure") => Number("view_settings.exposure", -32., 32.),
         ("Scene", "view_settings.gamma") => Number("view_settings.gamma", 0., 5.),
         ("Scene", "view_settings.view_transform") => Text("view_settings.view_transform"),
+        ("Scene", "view_settings.look") => Text("view_settings.look"),
+        ("Scene", "display_settings.display_device") => Text("display_settings.display_device"),
         ("Object", "location") => Vector("loc", 3),
         ("Object", "scale") => Vector(
             if record.field("scale").is_some() {
@@ -617,6 +781,11 @@ impl NativeEngine {
             }
             _ => {}
         }
+        if kind == Kind::Scene
+            && let Some(key) = path.strip_prefix("cycles.")
+        {
+            return self.get_scene_cycles(h, key);
+        }
         if path.starts_with("[\"") && path.ends_with("\"]") {
             return self.idprop_get(h, &serde_json::from_str::<[String; 1]>(path)?[0]);
         }
@@ -675,6 +844,11 @@ impl NativeEngine {
                 .as_bool()
                 .ok_or_else(|| ShimError::value("expected boolean"))
         };
+        if kind == Kind::Scene
+            && let Some(key) = path.strip_prefix("cycles.")
+        {
+            return self.set_scene_cycles(h, key, value);
+        }
         if path.starts_with("[\"") && path.ends_with("\"]") {
             return self.idprop_set(h, &serde_json::from_str::<[String; 1]>(path)?[0], value);
         }
@@ -862,6 +1036,224 @@ impl NativeEngine {
         self.note_animated_write(h, path, -1);
         Ok(())
     }
+    /// What Cycles setting `key` of a scene is stored as, where the renderer reads it: the
+    /// scene's system properties when they hold the add-on's group, else its custom
+    /// properties. `None` for a setting that was never stored.
+    pub fn scene_cycles_setting(&self, scene: Handle, key: &str) -> Result<Option<Value>> {
+        let id = self.value(scene)?;
+        if let Some(group) = system_group(id, "cycles") {
+            return Ok(group_member(group, key).and_then(member_json));
+        }
+        Ok(self
+            .idprop_get(scene, "cycles")
+            .ok()
+            .and_then(|group| group.get(key).cloned()))
+    }
+
+    fn get_scene_cycles(&self, scene: Handle, key: &str) -> Result<Value> {
+        let raw = self.scene_cycles_setting(scene, key)?;
+        let raw = raw.as_ref();
+        let int_or = |v: &Value| {
+            v.as_i64()
+                .or_else(|| v.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
+        };
+        let bool_or = |v: &Value| v.as_bool().or_else(|| int_or(v).map(|n| n != 0));
+        match key {
+            "device" => Ok(json!(match raw {
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("GPU") => "GPU",
+                Some(Value::String(_)) => "CPU",
+                Some(v) if int_or(v) == Some(1) => "GPU",
+                _ => "CPU",
+            })),
+            "samples" => raw
+                .and_then(int_or)
+                .map(|n| json!(n))
+                .ok_or_else(|| ShimError::missing("Scene.cycles.samples")),
+            "use_denoising" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
+            "denoiser" => Ok(json!(match raw {
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("OPTIX") => "OPTIX",
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("OPENIMAGEDENOISE") => {
+                    "OPENIMAGEDENOISE"
+                }
+                Some(v) if int_or(v) == Some(1) => "OPTIX",
+                _ => "OPENIMAGEDENOISE",
+            })),
+            "denoising_use_gpu" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            "use_auto_tile" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
+            "tile_size" => Ok(json!(raw.and_then(int_or).unwrap_or(2048))),
+            "seed" => Ok(json!(raw.and_then(int_or).unwrap_or(0))),
+            "use_animated_seed" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            "use_adaptive_sampling" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            "use_osl" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            "shading_system" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            other => raw
+                .cloned()
+                .ok_or_else(|| ShimError::missing(format!("Scene.cycles.{other}"))),
+        }
+    }
+
+    fn set_scene_cycles(&mut self, scene: Handle, key: &str, value: Value) -> Result<()> {
+        let stored = match key {
+            "device" => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| ShimError::value("cycles.device expects string"))?;
+                match s {
+                    "CPU" => json!(0),
+                    "GPU" => json!(1),
+                    _ => return Err(ShimError::value(format!("invalid cycles.device '{s}'"))),
+                }
+            }
+            "samples" => {
+                let n = value
+                    .as_i64()
+                    .ok_or_else(|| ShimError::value("cycles.samples expects integer"))?;
+                if !(1..=16_777_216).contains(&n) {
+                    return Err(ShimError::range("cycles.samples"));
+                }
+                json!(n)
+            }
+            "denoiser" => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| ShimError::value("cycles.denoiser expects string"))?;
+                match s {
+                    "OPENIMAGEDENOISE" => json!(2),
+                    "OPTIX" => json!(1),
+                    _ => return Err(ShimError::value(format!("invalid cycles.denoiser '{s}'"))),
+                }
+            }
+            "use_denoising" | "denoising_use_gpu" | "use_auto_tile" | "use_osl"
+            | "shading_system" => {
+                let b = value
+                    .as_bool()
+                    .ok_or_else(|| ShimError::value(format!("cycles.{key} expects boolean")))?;
+                json!(i64::from(b))
+            }
+            "tile_size" => {
+                let n = value
+                    .as_i64()
+                    .ok_or_else(|| ShimError::value("cycles.tile_size expects integer"))?;
+                if !(8..=8192).contains(&n) {
+                    return Err(ShimError::range("cycles.tile_size"));
+                }
+                json!(n)
+            }
+            _ => value,
+        };
+        if system_group(self.value(scene)?, "cycles").is_none() {
+            let mut group = self
+                .idprop_get(scene, "cycles")
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            group.insert(key.to_owned(), stored);
+            return self.idprop_set(scene, "cycles", Value::Object(group));
+        }
+        // A copy of the group among the custom properties, from before the settings moved,
+        // is kept in step: nothing reads two answers for one setting.
+        let copy = self
+            .idprop_get(scene, "cycles")
+            .ok()
+            .and_then(|v| v.as_object().cloned());
+        let Some(mut copy) = copy else {
+            return self.set_system_cycles(scene, key, &stored);
+        };
+        copy.insert(key.to_owned(), stored.clone());
+        self.transaction(|staged| {
+            staged.set_system_cycles(scene, key, &stored)?;
+            staged.idprop_set(scene, "cycles", Value::Object(copy))
+        })
+    }
+
+    /// Sets member `key` of the Cycles group in a scene's system properties, in place when
+    /// the member exists.
+    fn set_system_cycles(&mut self, scene: Handle, key: &str, value: &Value) -> Result<()> {
+        self.writable(scene)?;
+        let what = format!("cycles.{key}");
+        if key.is_empty() || key.contains('\0') {
+            return Err(ShimError::value(format!("invalid setting name '{key}'")));
+        }
+        let owner = scene.owner();
+        let (group, member, text) = {
+            let group = system_group(self.value(scene)?, "cycles")
+                .ok_or_else(|| ShimError::missing("Scene.cycles"))?;
+            let member = group_member(group, key);
+            if let Some(member) = member
+                && !matches!(
+                    member.int("type"),
+                    IDP_STRING | IDP_INT | IDP_FLOAT | IDP_DOUBLE | IDP_BOOLEAN
+                )
+            {
+                return Err(ShimError::value(format!(
+                    "{what} holds a group or an array, which cannot be set to one value"
+                )));
+            }
+            (
+                Key::data(owner, group.old()),
+                member.map(|member| (Key::data(owner, member.old()), member.int("type"))),
+                member
+                    .filter(|member| member.int("type") == IDP_STRING)
+                    .map_or(0, |member| member.ptr("data.pointer")),
+            )
+        };
+        let stored = stored(value, member.map(|(_, ty)| ty), &what)?;
+        self.edit(|e| {
+            let item = match member {
+                Some((item, _)) => {
+                    // The text of a string is a block of its own.
+                    if text != 0 && e.bytes(Key::data(owner, text)).is_ok() {
+                        e.delete(Key::data(owner, text))?;
+                    }
+                    item
+                }
+                None => {
+                    let item = e.add(owner, "IDProperty", 1)?;
+                    e.string(item, "name", key)?;
+                    e.push(group, "data.group", item)?;
+                    let members = e.value(group)?.int("len");
+                    e.int(group, "len", members + 1)?;
+                    item
+                }
+            };
+            e.int(item, "type", stored.ty())?;
+            for (field, cleared) in [("subtype", 0), ("len", 0), ("totallen", 0)] {
+                e.int(item, field, cleared)?;
+            }
+            e.ptr(item, "data.pointer", 0)?;
+            e.int(item, "data.val", 0)?;
+            e.int(item, "data.val2", 0)?;
+            match stored {
+                Stored::Int(n) => e.int(item, "data.val", i64::from(n))?,
+                Stored::Bool(flag) => e.int(item, "data.val", i64::from(flag))?,
+                Stored::Float(f) => e.floats(item, "data.val", &[f])?,
+                Stored::Double(f) => {
+                    let endian = e.file.header().endian;
+                    let bits = f.to_bits();
+                    let (first, second) = match endian {
+                        ba_blend::Endian::Little => (bits as u32, (bits >> 32) as u32),
+                        ba_blend::Endian::Big => ((bits >> 32) as u32, bits as u32),
+                    };
+                    e.int(item, "data.val", i64::from(first))?;
+                    e.int(item, "data.val2", i64::from(second))?;
+                }
+                Stored::Text(text) => {
+                    let mut bytes = text.as_bytes().to_vec();
+                    bytes.push(0);
+                    let length = i64::try_from(bytes.len())
+                        .map_err(|_| ShimError::range(format!("{what} is too long")))?;
+                    let block = e.raw(owner, &bytes)?;
+                    e.ptr(item, "data.pointer", block.old)?;
+                    e.int(item, "len", length)?;
+                    e.int(item, "totallen", length)?;
+                    e.int(item, "subtype", IDP_STRING_UTF8)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn set_f64(&mut self, h: Handle, key: &str, value: f64) -> Result<()> {
         if !value.is_finite() {
             return Err(ShimError::value("non-finite number"));
@@ -898,6 +1290,186 @@ mod tests {
             }
             .encode()?,
         )
+    }
+
+    /// A scene Blender 5.3 saved, with a material: the renderer's profile of the scene is
+    /// recorded when a material is lowered.
+    fn saved_by_blender() -> Result<NativeEngine> {
+        let mut engine =
+            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cloth.blend"))?;
+        engine.create(Kind::Material, "Paint")?;
+        Ok(engine)
+    }
+
+    /// The Cycles numbers the renderer takes from the evaluated scene: bounces first, the
+    /// film exposure tenth.
+    fn render_profile(engine: &NativeEngine) -> Vec<String> {
+        let scene = crate::scene::rebuild(&engine.snapshot()).unwrap();
+        let line = scene
+            .provenance
+            .lines()
+            .find_map(|line| line.strip_prefix("cycles-v1 "))
+            .unwrap_or_else(|| panic!("no profile in {:?}", scene.provenance));
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    fn system_cycles(engine: &NativeEngine) -> Vec<(String, i64, u64)> {
+        let scene = engine.active_scene().unwrap();
+        system_group(engine.value(scene).unwrap(), "cycles")
+            .map(|group| {
+                assert_eq!(group.int("len") as usize, group.list("data.group").count());
+                group
+                    .list("data.group")
+                    .map(|p| (p.string("name").to_owned(), p.int("type"), p.old()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn cycles_settings_of_a_blender_5_file_reach_the_renderer() -> Result<()> {
+        let mut engine = saved_by_blender()?;
+        let scene = engine.active_scene()?;
+        // Blender 5 keeps the add-on's settings in the scene's system properties.
+        let before = system_cycles(&engine);
+        assert_eq!(before.len(), 1);
+        assert_eq!((before[0].0.as_str(), before[0].1), ("sampling_pattern", 1));
+        let custom = engine.idprop_keys(scene)?;
+        assert!(!custom.iter().any(|key| key == "cycles"));
+        let profile = render_profile(&engine);
+        assert_eq!((profile[0].as_str(), profile[9].as_str()), ("12", "1"));
+
+        engine.set_json(scene, "cycles.max_bounces", json!(3))?;
+        engine.set_json(scene, "cycles.film_exposure", json!(2.5))?;
+        engine.set_json(scene, "cycles.samples", json!(64))?;
+        engine.set_json(scene, "cycles.use_denoising", json!(false))?;
+        engine.set_json(scene, "cycles.device", json!("GPU"))?;
+        engine.set_json(scene, "cycles.sampling_pattern", json!(2))?;
+        for engine in [&engine, &NativeEngine::from_bytes(engine.exact_save())?] {
+            let scene = engine.active_scene()?;
+            let profile = render_profile(engine);
+            assert_eq!((profile[0].as_str(), profile[9].as_str()), ("3", "2.5"));
+            assert_eq!(engine.get_json(scene, "cycles.max_bounces")?, json!(3));
+            assert_eq!(engine.get_json(scene, "cycles.film_exposure")?, json!(2.5));
+            assert_eq!(engine.get_json(scene, "cycles.samples")?, json!(64));
+            assert_eq!(
+                engine.get_json(scene, "cycles.use_denoising")?,
+                json!(false)
+            );
+            assert_eq!(engine.get_json(scene, "cycles.device")?, json!("GPU"));
+            assert_eq!(engine.get_json(scene, "cycles.sampling_pattern")?, json!(2));
+            assert_eq!(
+                engine.scene_cycles_setting(scene, "seed")?,
+                None,
+                "a setting never stored"
+            );
+            // Nothing was written among the custom properties.
+            assert_eq!(engine.idprop_keys(scene)?, custom);
+        }
+        // The member that was there is set in place; the new ones follow it, a number
+        // with a fraction as a double.
+        let after = system_cycles(&engine);
+        assert_eq!(after[0], ("sampling_pattern".to_owned(), 1, before[0].2));
+        let stored: Vec<_> = after.iter().map(|m| (m.0.as_str(), m.1)).collect();
+        assert_eq!(
+            stored[1..],
+            [
+                ("max_bounces", 1),
+                ("film_exposure", 8),
+                ("samples", 1),
+                ("use_denoising", 1),
+                ("device", 1)
+            ]
+        );
+        // A member keeps its type where the new value fits it.
+        engine.set_json(scene, "cycles.film_exposure", json!(4))?;
+        assert_eq!(system_cycles(&engine)[2].1, 8);
+        assert_eq!(engine.get_json(scene, "cycles.film_exposure")?, json!(4.0));
+        assert_eq!(render_profile(&engine)[9], "4");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cycles_setting_is_a_number_a_boolean_or_a_string_in_the_system_group() -> Result<()> {
+        let mut engine = saved_by_blender()?;
+        let scene = engine.active_scene()?;
+        engine.set_json(scene, "cycles.note", json!("draft"))?;
+        engine.set_json(scene, "cycles.flag", json!(true))?;
+        assert_eq!(engine.get_json(scene, "cycles.note")?, json!("draft"));
+        assert_eq!(engine.get_json(scene, "cycles.flag")?, json!(1));
+        let members = system_cycles(&engine);
+        assert_eq!((members[1].1, members[2].1), (0, 10));
+        let text = engine
+            .value(scene)
+            .map(|id| group_member(system_group(id, "cycles").unwrap(), "note").unwrap())?
+            .ptr("data.pointer");
+        assert!(engine.value(scene)?.block(text).is_some());
+        // Set to a number, the member is that number and its text is gone.
+        engine.set_json(scene, "cycles.note", json!(7))?;
+        assert_eq!(engine.get_json(scene, "cycles.note")?, json!(7));
+        assert_eq!(system_cycles(&engine)[1].1, 1);
+        assert!(engine.value(scene)?.block(text).is_none());
+        // A boolean stays one.
+        engine.set_json(scene, "cycles.flag", json!(0))?;
+        assert_eq!(system_cycles(&engine)[2].1, 10);
+        let before = engine.exact_save().to_vec();
+        for refused in [json!([1, 2]), json!({"a": 1}), json!(null)] {
+            assert!(engine.set_json(scene, "cycles.note", refused).is_err());
+            assert_eq!(engine.exact_save(), before);
+        }
+        let long = format!("cycles.{}", "n".repeat(64));
+        assert!(engine.set_json(scene, &long, json!(1)).is_err());
+        assert_eq!(engine.exact_save(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_of_the_cycles_group_among_custom_properties_is_kept_in_step() -> Result<()> {
+        let mut engine = saved_by_blender()?;
+        let scene = engine.active_scene()?;
+        // What a file from before the settings moved still carries.
+        engine.idprop_set(scene, "cycles", json!({"max_bounces": 9, "samples": 7}))?;
+        // The renderer and the getter read the system group, which holds neither.
+        assert_eq!(render_profile(&engine)[0], "12");
+        assert!(engine.get_json(scene, "cycles.samples").is_err());
+        engine.set_json(scene, "cycles.max_bounces", json!(3))?;
+        assert_eq!(render_profile(&engine)[0], "3");
+        assert_eq!(engine.get_json(scene, "cycles.max_bounces")?, json!(3));
+        assert_eq!(
+            engine.idprop_get(scene, "cycles")?,
+            json!({"max_bounces": 3, "samples": 7})
+        );
+        // A value neither place can hold changes neither.
+        let before = engine.exact_save().to_vec();
+        assert!(
+            engine
+                .set_json(scene, "cycles.max_bounces", json!([1]))
+                .is_err()
+        );
+        assert_eq!(engine.exact_save(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn cycles_settings_without_a_system_group_are_custom_properties() -> Result<()> {
+        let mut engine = factory()?;
+        let scene = engine.active_scene()?;
+        assert!(system_cycles(&engine).is_empty());
+        assert_eq!(render_profile(&engine)[0], "12");
+        engine.set_json(scene, "cycles.samples", json!(32))?;
+        engine.set_json(scene, "cycles.max_bounces", json!(5))?;
+        assert_eq!(
+            engine.idprop_get(scene, "cycles")?,
+            json!({"samples": 32, "max_bounces": 5})
+        );
+        assert!(system_cycles(&engine).is_empty());
+        assert_eq!(engine.get_json(scene, "cycles.samples")?, json!(32));
+        assert_eq!(
+            engine.scene_cycles_setting(scene, "max_bounces")?,
+            Some(json!(5))
+        );
+        assert_eq!(render_profile(&engine)[0], "5");
+        Ok(())
     }
 
     fn set_curve_path(

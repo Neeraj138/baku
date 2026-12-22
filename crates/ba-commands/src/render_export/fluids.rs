@@ -2,15 +2,11 @@
 //! blend is the prefix (Blender stops at ENDB). Only home resolves source paths.
 //! The child materializes one requested sample at a time under its private scratch.
 use super::policy::{self, ExportError};
-use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
-use crate::handlers::asset::{
-    Handles,
-    rna::{Arg, R},
-};
-use crate::handlers::fluid_gpu::playback;
+use super::{ASSET_OUTSIDE_ROOT, CACHE, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
 use anyhow::{Context, Result, ensure};
+use ba_blend::scene::ObjectType;
+use ba_core::dom::{Checkpoint, Handle, Kind, NativeEngine};
 use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence, Surface};
-use blender_sys::{BlenderEngine, rna};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -101,11 +97,31 @@ struct Timing {
     mode: String,
 }
 
-fn prop(id: R, key: &str) -> Option<String> {
-    let value = rna::idprop_get(id.0, key).ok()?;
-    (value.tag == rna::STRING)
-        .then(|| value.text().into_owned())
+const CACHE_PATH_KEYS: [&str; 5] = [
+    "baku_fluid_sequence_dir",
+    "baku_fluid_path",
+    "baku_fluid_bfluid_dir",
+    "baku_fluid_dir",
+    "baku_fluid_sequence_path",
+];
+
+fn prop(engine: &NativeEngine, id: Handle, key: &str) -> Option<String> {
+    engine
+        .idprop_get(id, key)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
         .filter(|s| !s.is_empty())
+}
+
+fn external_path(engine: &NativeEngine, id: Handle) -> Option<String> {
+    CACHE_PATH_KEYS.iter().find_map(|key| prop(engine, id, key))
+}
+
+fn is_managed(engine: &NativeEngine, id: Handle) -> bool {
+    engine
+        .idprop_get(id, "baku_fluid_managed")
+        .ok()
+        .is_some_and(|v| v == serde_json::Value::Bool(true) || v.as_i64() == Some(1))
 }
 
 fn proxy_layer(kind: &str, name: Option<&str>) -> Result<Layer, String> {
@@ -123,73 +139,81 @@ fn proxy_layer(kind: &str, name: Option<&str>) -> Result<Layer, String> {
     }
 }
 
-fn sources(volumes: bool) -> Result<Vec<Source>, String> {
-    let data = R::data()?;
+fn sources(engine: &NativeEngine, volumes: bool) -> Result<Vec<Source>, String> {
     let mut result = Vec::new();
-    let mut objects = R::context()?.ptr("scene")?.ptr("objects")?.items()?;
     let mut visited = BTreeSet::new();
     let mut active_volumes = BTreeSet::new();
-    while let Some(ob) = objects.pop() {
-        if !visited.insert(ob.string("name")?) {
+    for handle in engine.items(Kind::Object) {
+        let Ok(ob) = engine.value(handle) else {
+            continue;
+        };
+        let name = ob.id_name().to_owned();
+        if !visited.insert(name.clone()) {
             continue;
         }
-        if ob.string("instance_type")? == "COLLECTION"
-            && let Some(group) = ob.opt("instance_collection")?
+        let kind = ObjectType::from_raw(ob.int("type") as i16).as_str();
+        if volumes
+            && kind == "VOLUME"
+            && let Some(data) = ob.follow("data")
         {
-            objects.extend(group.ptr("all_objects")?.items()?);
+            active_volumes.insert(data.id_name().to_owned());
         }
-        let kind = ob.string("type")?;
-        if volumes && kind == "VOLUME" {
-            active_volumes.insert(ob.ptr("data")?.string("name")?);
-        }
-        if !matches!(kind.as_str(), "MESH" | "POINTCLOUD") {
+        if !matches!(kind, "MESH" | "POINTCLOUD") {
             continue;
         }
-        let Some(raw) = playback::external_path(ob)? else {
+        let Some(raw) = external_path(engine, handle) else {
             continue;
         };
-        if ob.opt("library")?.is_some() || ob.ptr("data")?.opt("library")?.is_some() {
+        let data_linked = ob.follow("data").is_some_and(|d| d.ptr("id.lib") != 0);
+        if ob.ptr("id.lib") != 0 || data_linked {
             return Err("linked fluid proxy".into());
-        };
-        let layer = proxy_layer(&kind, prop(ob, "baku_fluid_layer").as_deref())?;
+        }
+        let layer = proxy_layer(kind, prop(engine, handle, "baku_fluid_layer").as_deref())?;
         result.push(Source {
-            managed: playback::live::managed(ob),
-            name: ob.string("name")?,
+            managed: is_managed(engine, handle),
+            name,
             raw,
             layer,
             timing: None,
-            frames: prop(ob, "baku_fluid_frames")
+            frames: prop(engine, handle, "baku_fluid_frames")
                 .as_deref()
                 .map(frame_map)
                 .transpose()?,
         });
     }
     if volumes {
-        for v in data.ptr("volumes")?.items()? {
-            if !active_volumes.contains(&v.string("name")?) {
+        for v in engine.document().ids("VO") {
+            if v.ty() != "Volume" {
                 continue;
             }
-            let raw = v.string("filepath")?;
+            let name = v.id_name().to_owned();
+            if !active_volumes.contains(&name) {
+                continue;
+            }
+            let raw = v.string("filepath").to_owned();
             if raw.to_ascii_lowercase().ends_with(".vdb")
-                && v.opt("packed_file")?.is_none()
-                && v.opt("library")?.is_none()
+                && v.ptr("packedfile") == 0
+                && v.ptr("id.lib") == 0
             {
+                let is_seq = v.int("is_sequence") != 0;
+                let mode = match v.int("sequence_mode") {
+                    1 => "EXTEND",
+                    2 => "REPEAT",
+                    3 => "PING_PONG",
+                    _ => "CLIP",
+                };
                 result.push(Source {
                     managed: false,
-                    name: v.string("name")?,
+                    name,
                     raw,
                     layer: Layer::Vdb,
                     frames: None,
-                    timing: if v.boolean("is_sequence")? {
-                        Some(Timing {
-                            duration: v.int("frame_duration")?.into(),
-                            start: v.int("frame_start")?.into(),
-                            offset: v.int("frame_offset")?.into(),
-                            mode: v.string("sequence_mode")?,
-                        })
-                    } else {
-                        None
-                    },
+                    timing: is_seq.then(|| Timing {
+                        duration: v.int("frame_duration"),
+                        start: v.int("frame_start"),
+                        offset: v.int("frame_offset"),
+                        mode: mode.to_owned(),
+                    }),
                 });
             }
         }
@@ -493,16 +517,18 @@ impl Bundle {
     /// Fast, read-only Home farm preflight: validates linked/external assets and
     /// all fluid/VDB tracks (including denylist, existence, and worker scratch
     /// limits) without saving `.sealed.blend` or copying asset bytes.
-    pub fn preflight(engine: &BlenderEngine, frames: &[i32]) -> Result<Vec<String>, ExportError> {
-        let inputs = {
-            let _scope = Handles::acquire().map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-            sources(true).map_err(|_| ExportError::reason(LOCAL_ONLY))?
-        };
+    pub fn preflight(engine: &NativeEngine, frames: &[i32]) -> Result<Vec<String>, ExportError> {
+        let inputs = sources(engine, true).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
         let volumes: Vec<_> = inputs
             .iter()
             .filter(|s| s.layer == Layer::Vdb)
             .map(|s| s.name.as_str())
             .collect();
+        if let Some(first) = volumes.first() {
+            return Err(ExportError::reason(CACHE).with_detail(format!(
+                "external VDB volume '{first}' cannot be bound on farm workers yet"
+            )));
+        }
         let plan = super::linked::Plan::capture(engine, &volumes)?;
         if !inputs.is_empty() {
             let file = PathBuf::from(engine.file_path());
@@ -550,7 +576,7 @@ impl Bundle {
 
     /// Seal an export. Local sequence playback uses Local instead.
     pub fn capture(
-        engine: &BlenderEngine,
+        engine: &NativeEngine,
         scratch: &Path,
         frames: &[i32],
         farm: bool,
@@ -561,7 +587,7 @@ impl Bundle {
     /// Like [`Self::capture`], preserving local-only offending host paths when
     /// an asset is refused by the sensitive-path denylist.
     pub fn capture_detailed(
-        engine: &BlenderEngine,
+        engine: &NativeEngine,
         scratch: &Path,
         frames: &[i32],
         farm: bool,
@@ -570,16 +596,13 @@ impl Bundle {
     }
 
     pub(crate) fn capture_reporting(
-        engine: &BlenderEngine,
+        engine: &NativeEngine,
         scratch: &Path,
         frames: &[i32],
         farm: bool,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Self>, ExportError> {
-        let inputs = {
-            let _scope = Handles::acquire().map_err(|_| ExportError::reason(LOCAL_ONLY))?;
-            sources(farm).map_err(|_| ExportError::reason(LOCAL_ONLY))?
-        };
+        let inputs = sources(engine, farm).map_err(|_| ExportError::reason(LOCAL_ONLY))?;
         if !farm && inputs.is_empty() {
             return Ok(None);
         }
@@ -588,6 +611,11 @@ impl Bundle {
             .filter(|s| s.layer == Layer::Vdb)
             .map(|s| s.name.as_str())
             .collect();
+        if farm && let Some(first) = volumes.first() {
+            return Err(ExportError::reason(CACHE).with_detail(format!(
+                "external VDB volume '{first}' cannot be bound on farm workers yet"
+            )));
+        }
         let plan = if farm {
             let plan = super::linked::Plan::capture(engine, &volumes)?;
             warnings.extend_from_slice(plan.warnings());
@@ -728,11 +756,11 @@ impl Bundle {
         !self.index.tracks.is_empty()
     }
 
-    pub fn eligible(&self, engine: &BlenderEngine) -> Result<(), &'static str> {
+    pub fn eligible(&self, engine: &NativeEngine) -> Result<(), &'static str> {
         self.recheck(engine, None)
     }
 
-    pub fn recheck(&self, engine: &BlenderEngine, root: Option<&Path>) -> Result<(), &'static str> {
+    pub fn recheck(&self, engine: &NativeEngine, root: Option<&Path>) -> Result<(), &'static str> {
         let names: Vec<_> = self
             .index
             .tracks
@@ -757,76 +785,71 @@ impl Bundle {
         Ok(())
     }
 
-    pub fn bind<'a>(
+    pub fn bind(
         &self,
-        engine: &'a BlenderEngine,
+        engine: &mut NativeEngine,
         frame: i32,
         scratch: &Path,
-    ) -> Result<BoundFrame<'a>> {
-        let mut guard = BoundFrame::new(engine);
+    ) -> Result<BoundFrame> {
         if !self.external() {
-            return Ok(guard);
+            return Ok(BoundFrame::empty());
         }
-        let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
-        let data = R::data().map_err(anyhow::Error::msg)?;
-        for track in &self.index.tracks {
-            let sample = track
-                .frames
-                .get(&frame)
-                .context("frame absent from fluid bundle")?;
-            let tmp = tempfile::tempdir_in(scratch)?;
-            let dir = tmp.path();
-            if track.layer == Layer::Vdb {
-                let v = data
-                    .ptr("volumes")
-                    .and_then(|c| c.named(&track.name))
-                    .map_err(anyhow::Error::msg)?
-                    .context("missing volume")?;
-                let Some(span) = &sample.data else { continue };
-                let path = dir.join("sample.vdb");
-                fs::write(&path, &self.bytes[span.clone()])?;
-                let raw = v.string("filepath").map_err(anyhow::Error::msg)?;
-                let text = path.to_str().context("invalid scratch path")?;
-                let seq = v.boolean("is_sequence").map_err(anyhow::Error::msg)?;
-                guard.volumes.push((track.name.clone(), raw, seq, tmp));
-                v.set_bool("is_sequence", false)
-                    .and_then(|()| v.set_str("filepath", text))
-                    .map_err(anyhow::Error::msg)?;
-                continue;
-            }
-            if sample.number == 0 && sample.data.is_none() && track.index.is_some() {
-                let ob = data
-                    .ptr("objects")
-                    .and_then(|objects| objects.named(&track.name))
-                    .map_err(anyhow::Error::msg)?
-                    .context("missing fluid object")?;
-                ensure!(playback::live::managed(ob), "missing surface");
-                continue;
-            }
-            let bytes = &self.bytes[sample.data.clone().context("missing surface")?];
-            let proxy = if let Some(index) = &track.index {
-                fs::write(dir.join(MANIFEST), &self.bytes[index.clone()])?;
-                let seq = Sequence::open(dir)?;
-                let source = if track.layer == Layer::Spray && seq.embedded_spray() {
-                    Layer::Liquid
-                } else {
-                    track.layer
-                };
-                let file = dir.join(source.file(sample.number));
-                fs::write(&file, bytes)?;
-                if let Some(span) = &sample.scalars {
-                    fs::write(file.with_extension("scalars"), &self.bytes[span.clone()])?;
+        let mut guard = BoundFrame::begin(engine);
+        let apply_all = (|| -> Result<()> {
+            for track in &self.index.tracks {
+                let sample = track
+                    .frames
+                    .get(&frame)
+                    .context("frame absent from fluid bundle")?;
+                let tmp = tempfile::tempdir_in(scratch)?;
+                let dir = tmp.path();
+                if track.layer == Layer::Vdb {
+                    let Some(span) = &sample.data else { continue };
+                    let path = dir.join("sample.vdb");
+                    fs::write(&path, &self.bytes[span.clone()])?;
+                    guard.temp_dirs.push(tmp);
+                    anyhow::bail!(
+                        "binding external VDB volume '{}' is not yet wired on the native engine",
+                        track.name
+                    );
                 }
-                // The packed sample has already been retimed and stride-resolved
-                // at home. The worker only has that sample's bytes.
-                Proxy::indexed(&seq, dir, track.layer, i32::try_from(sample.number)?)?
-            } else {
-                Proxy::liquid(
-                    ba_fluid_gpu::export::read_bfluid_bytes(bytes)?,
-                    sample.number,
-                )?
-            };
-            guard.apply(data, &track.name, track.layer, proxy)?;
+                if sample.number == 0 && sample.data.is_none() && track.index.is_some() {
+                    let ob = engine
+                        .find(Kind::Object, &track.name)
+                        .map_err(anyhow::Error::msg)
+                        .context("missing fluid object")?;
+                    ensure!(is_managed(engine, ob), "missing surface");
+                    continue;
+                }
+                let bytes = &self.bytes[sample.data.clone().context("missing surface")?];
+                let proxy = if let Some(index) = &track.index {
+                    fs::write(dir.join(MANIFEST), &self.bytes[index.clone()])?;
+                    let seq = Sequence::open(dir)?;
+                    let source = if track.layer == Layer::Spray && seq.embedded_spray() {
+                        Layer::Liquid
+                    } else {
+                        track.layer
+                    };
+                    let file = dir.join(source.file(sample.number));
+                    fs::write(&file, bytes)?;
+                    if let Some(span) = &sample.scalars {
+                        fs::write(file.with_extension("scalars"), &self.bytes[span.clone()])?;
+                    }
+                    Proxy::indexed(&seq, dir, track.layer, i32::try_from(sample.number)?)?
+                } else {
+                    Proxy::liquid(
+                        ba_fluid_gpu::export::read_bfluid_bytes(bytes)?,
+                        sample.number,
+                    )?
+                };
+                guard.apply(engine, &track.name, track.layer, proxy)?;
+                guard.temp_dirs.push(tmp);
+            }
+            Ok(())
+        })();
+        if let Err(err) = apply_all {
+            let _ = guard.finish(engine);
+            return Err(err);
         }
         Ok(guard)
     }
@@ -834,22 +857,13 @@ impl Bundle {
 
 struct Proxy {
     surface: Surface,
-    time: f32,
-    mixed: bool,
-    foam: bool,
-    current: bool,
 }
 
 impl Proxy {
     fn indexed(seq: &Sequence, dir: &Path, layer: Layer, frame: i32) -> Result<Self> {
         let frame = u32::try_from(frame)?;
-        let liquid = layer == Layer::Liquid;
         Ok(Self {
             surface: seq.load(dir, layer, frame)?,
-            time: seq.sample_time(frame),
-            mixed: liquid && seq.mixed,
-            foam: liquid && seq.foam.is_some(),
-            current: liquid && !seq.legacy_foam(),
         })
     }
 
@@ -860,10 +874,6 @@ impl Proxy {
                 mesh: cache.mesh,
                 scalars: vec![],
             },
-            time: 0.,
-            mixed: false,
-            foam: false,
-            current: false,
         })
     }
 }
@@ -872,10 +882,6 @@ impl Proxy {
 /// sample directly, without export roots, staging or an aggregate byte cap.
 pub struct Local {
     tracks: Vec<(Source, Location, Option<Sequence>)>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    disabled: std::cell::Cell<bool>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    gpu: std::cell::OnceCell<Option<std::sync::Arc<ba_fluid_gpu::gpu_context::GpuContext>>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -894,11 +900,8 @@ pub fn streamed_frames() -> usize {
 }
 
 impl Local {
-    pub fn discover(engine: &BlenderEngine) -> Result<Option<Self>> {
-        let inputs = {
-            let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
-            sources(false).map_err(anyhow::Error::msg)?
-        };
+    pub fn discover(engine: &NativeEngine) -> Result<Option<Self>> {
+        let inputs = sources(engine, false).map_err(anyhow::Error::msg)?;
         if inputs.is_empty() {
             return Ok(None);
         }
@@ -913,185 +916,150 @@ impl Local {
                 .with_context(|| format!("fluid proxy {}: {}", source.name, loc.path.display()))?;
             tracks.push((source, loc, seq));
         }
-        Ok(Some(Self {
-            tracks,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            disabled: Default::default(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            gpu: Default::default(),
-        }))
+        Ok(Some(Self { tracks }))
     }
 
-    /// External frames are singleton renders, so each registration owns
-    /// exactly one sample. Never publish the placeholder on an import miss.
     pub(crate) fn render<T>(
         &self,
-        engine: &BlenderEngine,
+        engine: &mut NativeEngine,
         frame: i32,
-        mut draw: impl FnMut() -> Result<T, ba_protocol::CommandError>,
+        mut draw: impl FnMut(&mut NativeEngine) -> Result<T, ba_protocol::CommandError>,
     ) -> Result<T, ba_protocol::CommandError> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if !self.disabled.get()
-            && let Some(value) = self.try_render(engine, frame, &mut draw)?
-        {
+        if let Some(value) = self.try_render(engine, frame, &mut draw)? {
             return Ok(value);
         }
         let bound = self.bind(engine, frame).map_err(playback_error)?;
-        let result = draw();
-        bound.finish()?;
-        result
+        let result = draw(engine);
+        let restored = bound.finish(engine);
+        match (result, restored) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
     }
 
-    pub fn bind<'a>(&self, engine: &'a BlenderEngine, frame: i32) -> Result<BoundFrame<'a>> {
-        let mut guard = BoundFrame::new(engine);
-        let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
-        let data = R::data().map_err(anyhow::Error::msg)?;
-        for (source, location, seq) in &self.tracks {
-            if seq.as_ref().is_some_and(|seq| source.clipped(seq, frame)) {
-                continue;
-            }
-            let sample = source.sample_frame(frame)?;
-            let proxy = if let Some(seq) = seq {
-                Proxy::indexed(seq, &location.dir, source.layer, sample).with_context(|| {
-                    format!(
-                        "{}: frame {frame}, sample {sample} in {}",
-                        source.name,
-                        location.dir.display()
-                    )
-                })?
-            } else {
-                let path = location.unindexed(source.layer, sample)?;
-                Proxy::liquid(
-                    ba_fluid_gpu::export::read_bfluid_file(&path).with_context(|| {
+    pub fn bind(&self, engine: &mut NativeEngine, frame: i32) -> Result<BoundFrame> {
+        let mut guard = BoundFrame::begin(engine);
+        let apply_all = (|| -> Result<()> {
+            for (source, location, seq) in &self.tracks {
+                if seq.as_ref().is_some_and(|seq| source.clipped(seq, frame)) {
+                    continue;
+                }
+                let sample = source.sample_frame(frame)?;
+                let proxy = if let Some(seq) = seq {
+                    Proxy::indexed(seq, &location.dir, source.layer, sample).with_context(|| {
                         format!(
-                            "{}: frame {frame}, read sample {sample} at {}",
+                            "{}: frame {frame}, sample {sample} in {}",
                             source.name,
-                            path.display()
+                            location.dir.display()
                         )
-                    })?,
-                    u32::try_from(sample)?,
-                )?
-            };
-            guard.apply(data, &source.name, source.layer, proxy)?;
+                    })?
+                } else {
+                    let path = location.unindexed(source.layer, sample)?;
+                    Proxy::liquid(
+                        ba_fluid_gpu::export::read_bfluid_file(&path).with_context(|| {
+                            format!(
+                                "{}: frame {frame}, read sample {sample} at {}",
+                                source.name,
+                                path.display()
+                            )
+                        })?,
+                        u32::try_from(sample)?,
+                    )?
+                };
+                guard.apply(engine, &source.name, source.layer, proxy)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = apply_all {
+            let _ = guard.finish(engine);
+            return Err(err);
         }
         Ok(guard)
     }
 }
 
-impl<'a> BoundFrame<'a> {
-    fn new(engine: &'a BlenderEngine) -> Self {
+/// Owned checkpoint restoring any temporary fluid geometry uploaded for one
+/// frame. Pass the same [`NativeEngine`] back to [`Self::finish`] after the
+/// render returns so rendering can take `&mut NativeEngine`.
+pub struct BoundFrame {
+    checkpoint: Option<Checkpoint>,
+    temp_dirs: Vec<tempfile::TempDir>,
+}
+
+impl BoundFrame {
+    fn empty() -> Self {
         Self {
-            engine,
-            volumes: vec![],
-            proxies: vec![],
+            checkpoint: None,
+            temp_dirs: Vec::new(),
         }
     }
 
-    fn apply(&mut self, data: R, object: &str, layer: Layer, proxy: Proxy) -> Result<()> {
-        let Proxy {
-            surface,
-            time,
-            mixed,
-            foam,
-            current,
-        } = proxy;
-        let ob = data
-            .ptr("objects")
-            .and_then(|c| c.named(object))
-            .map_err(anyhow::Error::msg)?
+    fn begin(engine: &NativeEngine) -> Self {
+        Self {
+            checkpoint: Some(engine.checkpoint()),
+            temp_dirs: Vec::new(),
+        }
+    }
+
+    fn apply(
+        &mut self,
+        engine: &mut NativeEngine,
+        object: &str,
+        layer: Layer,
+        proxy: Proxy,
+    ) -> Result<()> {
+        let Proxy { surface, .. } = proxy;
+        let handle = engine
+            .find(Kind::Object, object)
+            .map_err(anyhow::Error::msg)
             .context("missing fluid object")?;
-        let mesh = ob.ptr("data").map_err(anyhow::Error::msg)?;
-        let collection = match ob.string("type").map_err(anyhow::Error::msg)?.as_str() {
-            "MESH" => "meshes",
-            "POINTCLOUD" if layer == Layer::Spray => "pointclouds",
-            _ => anyhow::bail!("invalid fluid object"),
+        let kind = {
+            let ob = engine.value(handle).map_err(anyhow::Error::msg)?;
+            ObjectType::from_raw(ob.int("type") as i16).as_str()
         };
-        let name = mesh.string("name").map_err(anyhow::Error::msg)?;
-        let copy = mesh.make("copy", &[]).map_err(anyhow::Error::msg)?;
-        if let Err(error) = ob.set_ptr("data", Some(copy)) {
-            let _ = data
-                .ptr(collection)
-                .and_then(|c| c.exec("remove", &[Arg::Ptr(copy)]));
-            return Err(anyhow::Error::msg(error));
-        }
-        self.proxies.push((object.to_owned(), collection, name));
-        if collection == "pointclouds" {
-            playback::upload_points(copy, surface).map_err(anyhow::Error::msg)?;
-        } else {
-            playback::upload(self.engine, object, surface, time, mixed, foam, current)
-                .map_err(anyhow::Error::msg)?;
-        }
-        Ok(())
-    }
-}
-
-/// Restore by name: render callbacks may have ended the original RNA scope.
-pub struct BoundFrame<'a> {
-    engine: &'a BlenderEngine,
-    volumes: Vec<(String, String, bool, tempfile::TempDir)>,
-    proxies: Vec<(String, &'static str, String)>,
-}
-
-impl BoundFrame<'_> {
-    /// Report a restoration error before the caller publishes this frame.
-    /// Drop also restores on early returns and cancellation.
-    pub fn finish(mut self) -> Result<(), ba_protocol::CommandError> {
-        self.restore().map_err(|e| {
-            ba_protocol::CommandError::new(
-                ba_protocol::ErrorCode::InvalidState,
-                format!("Restoring fluid playback: {e}"),
-            )
-        })
-    }
-
-    fn restore(&mut self) -> Result<(), String> {
-        if self.proxies.is_empty() && self.volumes.is_empty() {
-            return Ok(());
-        }
-        // Native frame-list renders enable persistent Cycles data even for
-        // singleton frames. Retire the graph before unlinking transient IDs
-        // or removing its VDB files, including on early return.
-        let _handles = Handles::acquire()?;
-        let data = R::data()?;
-        if self.engine.gpu_enabled() {
-            self.engine.gpu_release().map_err(|e| e.message)?;
-        } else {
-            // GPU release is a no-op in CPU-only processes. The RNA update
-            // for disabling persistent data frees the scene's render graph.
-            for scene in data.ptr("scenes")?.items()? {
-                let render = scene.ptr("render")?;
-                let keep = render.boolean("use_persistent_data")?;
-                render.set_bool("use_persistent_data", false)?;
-                if keep {
-                    render.set_bool("use_persistent_data", true)?;
-                }
+        match kind {
+            "MESH" => {
+                let mesh = &surface.mesh;
+                ensure!(
+                    mesh.vertex_count() <= i32::MAX as usize
+                        && mesh.indices.len() <= i32::MAX as usize,
+                    "mesh exceeds Blender index limits"
+                );
+                let face_sizes = vec![3i32; mesh.triangle_count()];
+                engine
+                    .mesh_upload(
+                        object,
+                        mesh.positions.as_flattened(),
+                        bytemuck::cast_slice(&mesh.indices),
+                        &face_sizes,
+                        true,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                Ok(())
             }
+            "POINTCLOUD" if layer == Layer::Spray => {
+                anyhow::bail!(
+                    "binding fluid spray point cloud '{object}' is not yet wired on the native engine"
+                )
+            }
+            _ => anyhow::bail!("invalid fluid object"),
         }
-        for (name, raw, seq, _tmp) in self.volumes.drain(..) {
-            let volume = data.ptr("volumes")?.named(&name)?.ok_or("missing volume")?;
-            volume.set_str("filepath", &raw)?;
-            volume.set_bool("is_sequence", seq)?;
-        }
-        for (name, collection, old) in self.proxies.drain(..) {
-            let objects = data.ptr("objects")?;
-            let proxies = data.ptr(collection)?;
-            let ob = objects.named(&name)?.ok_or("missing fluid object")?;
-            let tmp = ob.ptr("data")?;
-            ob.set_ptr(
-                "data",
-                Some(proxies.named(&old)?.ok_or("missing original data")?),
-            )?;
-            proxies.exec("remove", &[Arg::Ptr(tmp)])?;
-        }
-        Ok(())
     }
-}
 
-impl Drop for BoundFrame<'_> {
-    fn drop(&mut self) {
-        if let Err(error) = self.restore() {
-            eprintln!("ba: restoring fluid playback: {error}");
+    /// Restore the scene checkpoint captured before binding this frame.
+    pub fn finish(mut self, engine: &mut NativeEngine) -> Result<(), ba_protocol::CommandError> {
+        if let Some(cp) = self.checkpoint.take() {
+            engine.restore(&cp).map_err(|e| {
+                ba_protocol::CommandError::new(
+                    ba_protocol::ErrorCode::InvalidState,
+                    format!("Restoring fluid playback: {e}"),
+                )
+            })?;
         }
+        self.temp_dirs.clear();
+        Ok(())
     }
 }
 
@@ -1186,4 +1154,170 @@ fn oversized_vdb_is_refused_before_payload_copy() {
     };
     let result = Bundle::pack(b"BLENDER", &root, &root, vec![source], &[1]);
     assert_eq!(result.err().unwrap().to_string(), STAGING);
+}
+
+#[test]
+fn bind_restores_checkpoint_when_later_track_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let bfluid_path = root.join("frame_0001.bfluid");
+    let frame_data = ba_fluid_gpu::export::BfluidFrame {
+        frame: 1,
+        mesh: ba_fluid_gpu::mesher::FluidMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            velocities: vec![[0.0; 3]; 3],
+            indices: vec![0, 1, 2],
+            active_cells: 1,
+            vertex_overflow: false,
+            triangle_overflow: false,
+            extract_ms: 0.0,
+        },
+        whitewater: vec![],
+    };
+    ba_fluid_gpu::export::write_bfluid_file(&bfluid_path, &frame_data).unwrap();
+    let vdb_path = root.join("smoke.vdb");
+    fs::write(&vdb_path, [32u8, 66, 68, 86, 0, 0, 0, 0]).unwrap();
+
+    let mut engine = NativeEngine::from_bytes(
+        &ba_core::dom::ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()
+        .unwrap(),
+    )
+    .unwrap();
+    let before = engine.exact_save().to_vec();
+
+    // Bundle::bind: track 1 uploads Cube, track 2 fails on VDB -> Cube must be restored.
+    let bundle = Bundle::pack(
+        b"BLENDER",
+        &root,
+        &root,
+        vec![
+            Source {
+                managed: false,
+                name: "Cube".into(),
+                raw: bfluid_path.to_string_lossy().into_owned(),
+                layer: Layer::Liquid,
+                timing: None,
+                frames: None,
+            },
+            Source {
+                managed: false,
+                name: "Mist".into(),
+                raw: vdb_path.to_string_lossy().into_owned(),
+                layer: Layer::Vdb,
+                timing: None,
+                frames: None,
+            },
+        ],
+        &[1],
+    )
+    .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    assert!(bundle.bind(&mut engine, 1, scratch.path()).is_err());
+    assert_eq!(engine.exact_save(), before.as_slice());
+
+    // Local::bind: track 1 uploads Cube, track 2 fails on missing object -> Cube restored.
+    let local = Local {
+        tracks: vec![
+            (
+                Source {
+                    managed: false,
+                    name: "Cube".into(),
+                    raw: bfluid_path.to_string_lossy().into_owned(),
+                    layer: Layer::Liquid,
+                    timing: None,
+                    frames: None,
+                },
+                Location {
+                    path: bfluid_path.clone(),
+                    dir: root.clone(),
+                    direct: true,
+                },
+                None,
+            ),
+            (
+                Source {
+                    managed: false,
+                    name: "MissingProxy".into(),
+                    raw: bfluid_path.to_string_lossy().into_owned(),
+                    layer: Layer::Liquid,
+                    timing: None,
+                    frames: None,
+                },
+                Location {
+                    path: bfluid_path,
+                    dir: root,
+                    direct: true,
+                },
+                None,
+            ),
+        ],
+    };
+    assert!(local.bind(&mut engine, 1).is_err());
+    assert_eq!(engine.exact_save(), before.as_slice());
+}
+
+#[test]
+fn external_vdb_volume_uses_vo_code_and_refuses_with_cache_reason() {
+    use ba_blend::{Blend, Block};
+    let mut engine = NativeEngine::from_bytes(
+        &ba_core::dom::ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()
+        .unwrap(),
+    )
+    .unwrap();
+    engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+    let mut raw = engine.document().as_bytes().to_vec();
+    let base = Blend::parse(&raw).unwrap();
+    let (dna, header) = (base.dna(), base.header());
+    let ptr_sz = header.pointer_size;
+    let vol_sdna = dna.find("Volume").unwrap();
+    let vol_size = dna.structure(vol_sdna).unwrap().size;
+    let free_old = base.blocks().iter().map(|b| b.old).max().unwrap_or(0) + 0x2000;
+    let mut vol_payload = vec![0u8; vol_size];
+    let id_sdna = dna.find("ID").unwrap();
+    let id_name = dna.field(id_sdna, "name").unwrap();
+    vol_payload[id_name.offset..id_name.offset + 7].copy_from_slice(b"VOSmoke");
+    let fp_field = dna.field(vol_sdna, "filepath").unwrap();
+    vol_payload[fp_field.offset..fp_field.offset + 11].copy_from_slice(b"//smoke.vdb");
+    let vol_block = Block {
+        code: [86, 79, 0, 0],
+        old: free_old,
+        sdna: vol_sdna,
+        count: 1,
+        len: vol_size,
+        start: 0,
+    };
+    let mut inserted = vol_block.encode(header).unwrap();
+    inserted.extend_from_slice(&vol_payload);
+    // Retarget Cube object to Volume type (29) pointing at VOSmoke.
+    let cube = base.objects().find(|o| o.name == "Cube").unwrap();
+    let cube_start = base.block(cube.old).unwrap().start;
+    let ob_sdna = dna.find("Object").unwrap();
+    let (ob_type_off, ob_type_sz) = {
+        let f = dna.field(ob_sdna, "type").unwrap();
+        (f.offset, f.size)
+    };
+    let ob_data_off = dna.field(ob_sdna, "data").unwrap().offset;
+    let insert_at = base.blocks().iter().find(|b| b.code == *b"DNA1").unwrap().start
+        - header.block_size();
+    raw[cube_start + ob_type_off..cube_start + ob_type_off + ob_type_sz]
+        .copy_from_slice(&29u16.to_le_bytes()[..ob_type_sz]);
+    raw[cube_start + ob_data_off..cube_start + ob_data_off + ptr_sz]
+        .copy_from_slice(&free_old.to_le_bytes()[..ptr_sz]);
+    raw.splice(insert_at..insert_at, inserted);
+    let patched = NativeEngine::from_bytes(&raw).unwrap();
+    let found = sources(&patched, true).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].layer, Layer::Vdb);
+    assert_eq!(found[0].name, "Smoke");
+    let err = Bundle::preflight(&patched, &[1]).unwrap_err();
+    assert_eq!(err.reason, CACHE, "expected CACHE, got {err:?}");
 }

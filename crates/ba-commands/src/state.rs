@@ -57,13 +57,11 @@ pub struct SessionState {
     pub(crate) loaded_source: Option<LoadedSource>,
     pub(crate) staging_save: bool,
     pub inputs: crate::render_inputs::Inputs,
-    pub mirror: crate::mirror::Mirror,
     pub session_id: String,
     pub started_at: Instant,
     pub scratch_dir: PathBuf,
     /// Staged post renders share a single review slot despite their fresh
     /// output names. Ordinary renders keep their own per-output slots.
-    #[cfg(feature = "script")]
     pub(crate) post_preview: Option<PathBuf>,
     /// This process's ownership of `scratch_dir`; None when the dir could not be made (the commands
     /// that write there report it).
@@ -84,8 +82,8 @@ pub struct SessionState {
     pub oracle_cache: Option<serde_json::Value>,
     /// Per-shot contact-sheet tiles (render.contact_sheet shots=true).
     pub shot_tiles: crate::shots::TileCache,
-    /// Depsgraph evaluation left for the next command that needs it (see `eval`).
-    pub eval_pending: Option<crate::eval::Pending>,
+    /// Resident GPU modifier stacks of the bake and physics commands, by object name.
+    pub gpu_hooks: crate::native_physics_bake_ops::GpuHooks,
     /// The files Baku wrote since the oldest restore point, and what they held before
     /// (crate::file_rollback).
     pub files: crate::file_rollback::FileJournal,
@@ -160,7 +158,6 @@ impl SessionState {
             staging_save: false,
             started_at: Instant::now(),
             scratch_dir,
-            #[cfg(feature = "script")]
             post_preview: None,
             scratch_owner,
             producer_generation: std::hash::BuildHasher::hash_one(
@@ -170,7 +167,6 @@ impl SessionState {
             script_touch_epoch: 0,
             command_count: 0,
             inputs: Default::default(),
-            mirror: Default::default(),
             dirty: false,
             shutdown_requested: false,
             snapshots: BTreeMap::new(),
@@ -179,7 +175,7 @@ impl SessionState {
             snapshot_seq: 0,
             oracle_cache: None,
             shot_tiles: Default::default(),
-            eval_pending: None,
+            gpu_hooks: Default::default(),
             files: Default::default(),
             file_run: None,
             extensions_project: None,

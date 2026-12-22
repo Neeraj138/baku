@@ -526,30 +526,6 @@ pub(crate) fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     missing
 }
 
-/// Only adopt a file's stamp after the publisher has committed. A
-/// locally rolled back or refused publication must not replace the stamp
-/// of an earlier write with an unrelated external edit.
-pub(crate) fn publication<T>(
-    ctx: &mut crate::CommandContext<'_>,
-    publish: impl FnOnce(&mut crate::CommandContext<'_>, &mut Vec<PathBuf>) -> Result<T, CommandError>,
-) -> Result<T, CommandError> {
-    let point = ctx.state.files.next_seq();
-    let mut keys = Vec::new();
-    let result = publish(ctx, &mut keys);
-    if result.is_ok() {
-        for key in keys {
-            ctx.state.after_file_write(&key);
-        }
-    } else if ctx.state.files.touched_since(point) {
-        let store = ctx.state.file_store();
-        let journal = &mut ctx.state.files;
-        journal.events.retain(|entry| entry.seq < point);
-        journal.unkept.retain(|entry| entry.seq < point);
-        journal.collect_unreferenced(&store);
-    }
-    result
-}
-
 /// Command-local rollback also runs for a caught error (no script abort).
 /// Record only mkdir calls we won, and remove only empty directories.
 #[derive(Default)]
@@ -714,6 +690,35 @@ impl FileJournal {
         }
     }
 
+    /// A publication that began at `point` (the journal's [`Self::next_seq`] then) failed.
+    /// What it journaled for a file that still holds what was kept for it is dropped: nothing
+    /// was written there, so what the file holds from now on is not Baku's. A file the failed
+    /// publication did change stays journaled, as a write of Baku's to put back.
+    pub fn abandon_since(&mut self, store: &Path, point: u64) {
+        let (attempted, earlier): (Vec<Event>, Vec<Event>) = std::mem::take(&mut self.events)
+            .into_iter()
+            .partition(|event| event.seq >= point);
+        self.events = earlier;
+        for event in attempted {
+            let untouched = match &event.before {
+                Before::Absent { .. } => matches!(
+                    std::fs::symlink_metadata(&event.path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ),
+                Before::Blob { hash, size } => {
+                    std::fs::symlink_metadata(&event.path)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == *size)
+                        && hash_file(&event.path).is_ok_and(|now| now == *hash)
+                }
+            };
+            if !untouched {
+                let path = event.path.clone();
+                self.events.push(event);
+                self.after_write(&path);
+            }
+        }
+        self.collect_unreferenced(store);
+    }
     /// The path's current state, stored.
     fn keep(&mut self, store: &Path, key: &Path, cap: u64) -> Result<Before, String> {
         let size = match std::fs::symlink_metadata(key) {
@@ -1108,53 +1113,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Reload the images in bpy.data.images that show one of `paths` (Image.reload), so their pixels
-/// are the restored file's (or the missing file's, for one that was removed). A dirty image keeps
-/// its pixels: they are edits of the session's, not the file's. Returns the reloaded names.
-pub fn reload_images(paths: &[PathBuf]) -> Vec<String> {
-    use blender_sys::rna;
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let reload = || -> Option<Vec<String>> {
-        let data = rna::root(0).ok()?;
-        let coll = rna::get(data, crate::mirror::prop(data, "images")?).ok()?;
-        if coll.tag != rna::HANDLE {
-            return None;
-        }
-        let images = rna::coll_items(coll.num, |items| items.to_vec()).ok()?;
-        let mut reloaded = Vec::new();
-        for image in images {
-            let ty = crate::mirror::descriptor(image)?;
-            let (Some(dirty), Some(name), Some(file), Some(reload)) = (
-                crate::mirror::index(&ty, "props", "is_dirty"),
-                crate::mirror::index(&ty, "props", "name_full"),
-                crate::mirror::index(&ty, "funcs", "filepath_from_user"),
-                crate::mirror::index(&ty, "funcs", "reload"),
-            ) else {
-                continue;
-            };
-            if rna::get(image, dirty).is_ok_and(|v| v.num != 0.0) {
-                continue;
-            }
-            let Ok(shown) = rna::call(image, file, &[]) else {
-                continue;
-            };
-            let shown = PathBuf::from(shown.text().into_owned());
-            if shown.as_os_str().is_empty() || !paths.iter().any(|p| same_file(p, &shown)) {
-                continue;
-            }
-            if rna::call(image, reload, &[]).is_ok()
-                && let Ok(name) = rna::get(image, name)
-            {
-                reloaded.push(name.text().into_owned());
-            }
-        }
-        Some(reloaded)
-    };
-    crate::mirror::with_scope(|| Ok(reload().unwrap_or_default())).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1295,5 +1253,37 @@ mod tests {
         assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
         j.forget_before(&store, None);
         assert!(j.is_empty() && !store.exists());
+    }
+    #[test]
+    fn a_failed_publication_adopts_nothing_it_did_not_write() {
+        let d = dir("abandon");
+        let store = d.join("store");
+        let (kept, made, changed) = (d.join("kept.txt"), d.join("made.txt"), d.join("half.txt"));
+        std::fs::write(&kept, "user v1").unwrap();
+        std::fs::write(&changed, "before").unwrap();
+        let mut j = FileJournal::default();
+        let point = j.next_seq();
+        write(&mut j, &store, &kept, "baku", point);
+
+        // The user edits the file Baku wrote, then a publication to it fails before writing.
+        std::fs::write(&kept, "user v2").unwrap();
+        let attempt = j.next_seq();
+        for path in [&kept, &made, &changed] {
+            let key = file_key(path).unwrap();
+            j.before_write(&store, &key, point, true, u64::MAX).unwrap();
+        }
+        // It left one file half done.
+        std::fs::write(&changed, "partial").unwrap();
+        j.abandon_since(&store, attempt);
+
+        // The edit is the user's: a restore reports it and leaves it. The file that was never
+        // made is not journaled, and the one left half done is put back.
+        let restored = restore(&mut j, &store, point, point);
+        assert_eq!(restored.changed_outside, std::slice::from_ref(&kept));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "user v2");
+        assert_eq!(restored.restored, std::slice::from_ref(&changed));
+        assert_eq!(std::fs::read_to_string(&changed).unwrap(), "before");
+        assert!(restored.removed.is_empty() && restored.not_restored.is_empty());
+        assert!(!made.exists());
     }
 }

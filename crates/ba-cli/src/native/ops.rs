@@ -38,7 +38,7 @@ fn cwd_root(p: &Value) -> Result<PathBuf> {
     }
 }
 
-fn eval_js(dir: &Path, code: &str, params: Value, root: Option<&Path>) -> Result<Value> {
+pub(super) fn eval_js(dir: &Path, code: &str, params: Value, root: Option<&Path>) -> Result<Value> {
     let mut req = json!({ "code": code, "params": params });
     if let Some(r) = root {
         req["root"] = json!(r);
@@ -168,33 +168,8 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
                 "info": qa["info"],
             }))
         }
-        "scene.overlaps" => {
-            let tol = p["tolerance"].as_f64().unwrap_or(0.0);
-            eval_js(dir, "return ba.shape._exactOverlaps(params.tol);", json!({ "tol": tol }), None)
-        }
-        "spatial.clearance" => {
-            if let Some(pairs) = p.get("pairs").and_then(Value::as_array) {
-                return eval_js(
-                    dir,
-                    r#"
-                    const out = [];
-                    for (const pr of params.pairs) {
-                        const a = Array.isArray(pr) ? pr[0] : (pr.a ?? pr.object_a ?? pr.from);
-                        const b = Array.isArray(pr) ? pr[1] : (pr.b ?? pr.object_b ?? pr.to);
-                        out.push(ba.shape._exactClearance(a, b));
-                    }
-                    return { ok: true, count: out.length, pairs: out };
-                    "#,
-                    json!({ "pairs": pairs }),
-                    None,
-                );
-            }
-            let a = p["a"].as_str().or_else(|| p["object_a"].as_str()).or_else(|| p["from"].as_str())
-                .context("spatial.clearance requires 'a' and 'b' (or 'pairs')")?;
-            let b = p["b"].as_str().or_else(|| p["object_b"].as_str()).or_else(|| p["to"].as_str())
-                .context("spatial.clearance requires 'a' and 'b' (or 'pairs')")?;
-            eval_js(dir, "return ba.shape._exactClearance(params.a, params.b);", json!({ "a": a, "b": b }), None)
-        }
+        "scene.overlaps" => super::spatial::overlaps(dir, p),
+        "spatial.clearance" => super::spatial::clearance(dir, p),
         "mesh.compare" => {
             let a = p["a"].as_str().or_else(|| p["object_a"].as_str()).or_else(|| p["source"].as_str())
                 .context("mesh.compare requires 'a' and 'b'")?;

@@ -84,11 +84,11 @@ impl Lane {
         let dir = super::scratch::create(&launcher.state)?;
         let scene = dir.path().join("scene.blend");
         fs::write(&scene, b"baku/reference/1")?;
-        let library = blender_sys::loaded_lib_path();
+        let library = super::launcher::cycles_runtime_dir()?;
         let budget = cfg.shader_cache_size;
         let command = sandbox::macos::command(
             &launcher.exe,
-            library.parent().context("runtime")?,
+            &library,
             &scene,
             &dir.path().join("out"),
             Device::Metal,
@@ -144,8 +144,7 @@ impl Lane {
     }
 
     async fn stop(&mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        super::launcher::kill_process_tree(&mut self.child).await;
     }
 
     /// Replace the one private sealed input and its linked tree before the
@@ -265,8 +264,7 @@ impl Lane {
             result = exchange => result.map(Some),
         };
         if !matches!(result, Ok(Some(_))) {
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+            super::launcher::kill_process_tree(&mut self.child).await;
         }
         self.admission = None;
         let Some(done) = result? else { return Ok(None) };
@@ -291,6 +289,12 @@ impl Lane {
         }
         fs::remove_file(out.join(sandbox::FRAME_FILE))?;
         Ok(Some((png, done)))
+    }
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        super::launcher::signal_process_group(&self.child, libc::SIGKILL);
     }
 }
 
@@ -587,7 +591,7 @@ async fn retained_child_reopens_distinct_sealed_inputs() -> Result<()> {
         std::path::PathBuf::from(std::env::var_os("BA_METAL_DAEMON").context("BA_METAL_DAEMON")?)
             .canonicalize()?;
     let scenes = {
-        let engine = blender_sys::BlenderEngine::init_default(false)?;
+        let mut engine = ba_commands::NativeEngine::init_default(false)?;
         let registry = HandlerRegistry::new();
         let specs = ba_spec::SpecRegistry::load_all();
         let mut scenes = vec![];
@@ -608,7 +612,7 @@ async fn retained_child_reopens_distinct_sealed_inputs() -> Result<()> {
                 sc.collection.objects.link(cam);
                 sc.camera=cam;
                 return true;"#}),
-                    &engine,
+                    &mut engine,
                     &mut SessionState::new("metal-reload"),
                     &mut Default::default(),
                     &specs,

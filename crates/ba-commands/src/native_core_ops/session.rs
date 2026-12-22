@@ -15,25 +15,54 @@ use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
-/// Render capability as session.ping and session.info report it. A session without the GPU
-/// reports what the daemon recorded about that: why it has none, and a failed initialisation.
-/// With it, the session initialises no GPU module itself, so the backend stays lazy for as long
-/// as GPU rendering is permitted, and the Cycles device is the configured one until a renderer
-/// of this session resolved it.
+/// Render capability as session.ping and session.info report it: what the daemon recorded
+/// (`crate::handlers::gpu`), which is why the session has the GPU or not, a failed
+/// initialisation, and the measured state of a separate renderer once it reported one. With the
+/// GPU the session initialises no GPU module itself, so the backend stays lazy for as long as
+/// GPU rendering is permitted, and the Cycles device is the configured one until a renderer of
+/// this session resolved it.
 fn gpu_state(engine: &NativeEngine, config: &BaConfig) -> Value {
-    if !engine.gpu_enabled() {
-        return crate::handlers::gpu::state(false, false);
+    let mut state = crate::handlers::gpu::state(engine.gpu_enabled(), false);
+    // A renderer's own report names its worker, and a render that ran names its device.
+    if !engine.gpu_enabled()
+        || state.get("worker_pid").is_some()
+        || crate::handlers::render::last_cycles_device().is_some()
+    {
+        return state;
     }
     let resolved = engine
         .gpu_info_json()
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|info| info["device"].as_str().map(str::to_string));
-    json!({
-        "enabled": true,
-        "backend": "lazy",
-        "cycles_device": resolved.unwrap_or_else(|| config.cycles_device.clone()),
-    })
+    state["cycles_device"] = json!(resolved.unwrap_or_else(|| config.cycles_device.clone()));
+    state
+}
+
+/// A save of a published copy of the scene that the session reserved at the path the copy is
+/// published at ([`reserve_published`]), for [`record_published`] once the file is there.
+pub(crate) struct PublishedSave(Option<(ba_edit::lineage::Save, PathBuf)>);
+
+/// Before a copy of the scene is published at `path`: whether the session may write there,
+/// and for a shot of an edit project the save it reserves, as `session.save` to that path
+/// does.
+pub(crate) fn reserve_published(
+    ctx: &NativeCommandContext<'_>,
+    path: &std::path::Path,
+) -> Result<PublishedSave, CommandError> {
+    source::before_save(ctx, path).map(PublishedSave)
+}
+
+/// The copy is at the path [`reserve_published`] reserved: the shot's lineage is recorded and
+/// the session follows it, as after a `session.save` there. `result` is the save's result.
+pub(crate) fn record_published(
+    ctx: &mut NativeCommandContext<'_>,
+    save: PublishedSave,
+    result: &mut Value,
+) {
+    if save.0.is_some() {
+        source::saved(ctx, save.0, false, result);
+    }
 }
 
 fn uptime_s(ctx: &NativeCommandContext<'_>) -> f64 {
@@ -42,15 +71,18 @@ fn uptime_s(ctx: &NativeCommandContext<'_>) -> f64 {
 
 fn handle_ping(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     if bool_param(params, "init_gpu", false) {
-        if !ctx.engine.gpu_enabled() {
+        if ctx.engine.gpu_enabled() {
+            // The renderer starts with the session's first GPU render; what there is to report
+            // before that is whether the engine can say what it would use.
+            ctx.engine.gpu_info_json().map_err(shim)?;
+        } else if crate::render_executor::enabled() {
+            crate::render_executor::probe(ctx.config)?;
+        } else {
             return Err(invalid_state(
                 "init_gpu needs the GPU, but this daemon was started without GPU init (gpu = false)",
             )
             .with_hint(crate::handlers::render::GPU_OPT_IN_HINT));
         }
-        // The renderer starts with the session's first GPU render; what there is to report
-        // before that is whether the engine can say what it would use.
-        ctx.engine.gpu_info_json().map_err(shim)?;
     }
     Ok(json!({
         "pong": true,
@@ -194,6 +226,9 @@ fn handle_info(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Val
         "snapshots": super::snapshot::snapshot_rows(ctx.state),
         "build": build_info(),
     });
+    if let Some(cache) = crate::handlers::session::cache_fallback() {
+        info["gpu"]["cache_fallback"] = cache.clone();
+    }
     if ctx.state.access.read_only {
         info["read_only"] = json!(true);
     }
@@ -202,6 +237,11 @@ fn handle_info(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Val
     }
     if let Some(file) = saved_file_state(&filepath) {
         info["file"] = file;
+    }
+    // Reported, never blocking: session liveness is a lock file in the runtime folder, which
+    // a network filesystem only emulates.
+    if let Some(fs) = crate::handlers::session::runtime_fs() {
+        info["runtime_fs"] = json!(fs);
     }
     if bool_param(params, "digest", false) {
         info["digest"] = scene_digest(ctx.engine)?;
@@ -402,6 +442,21 @@ mod tests {
     }
     #[test]
     fn init_gpu_needs_a_gpu_session() {
+        // LAST_CYCLES_DEVICE is process-global; run in a child process so parallel render tests
+        // cannot pin a resolved device before this test reads config.cycles_device.
+        const CHILD: &str = "BAKU_INIT_GPU_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "native_core_ops::session::tests::init_gpu_needs_a_gpu_session",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
         let mut h = Harness::factory();
         let refused = h.err("session.ping", json!({"init_gpu": true}));
         assert_eq!(refused.code, ErrorCode::InvalidState);
@@ -417,11 +472,70 @@ mod tests {
         let mut gpu = gpu_harness();
         gpu.config.cycles_device = "METAL".into();
         let pong = gpu.ok("session.ping", json!({"init_gpu": true}));
+        // The rest is the process's, recorded once: another test may have recorded a reason
+        // or a GPU module's info.
+        assert_eq!(pong["gpu"]["enabled"], true);
+        assert_eq!(pong["gpu"]["cycles_device"], "METAL");
+        assert!(pong["gpu"]["backend"].is_string(), "{pong}");
+        assert_eq!(gpu.ok("session.info", json!({}))["gpu"], pong["gpu"]);
+    }
+
+    #[test]
+    fn info_reports_what_the_daemon_recorded_about_itself() {
+        // The records are the process's and set once: made in a process of this test's own,
+        // so no other test reads them.
+        const CHILD: &str = "BAKU_SESSION_FACTS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "native_core_ops::session::tests::info_reports_what_the_daemon_recorded_about_itself",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut gpu = gpu_harness();
+        gpu.config.cycles_device = "METAL".into();
+        let before = gpu.ok("session.info", json!({}));
+        // Nothing recorded: the session's own view, lazy until a renderer starts.
         assert_eq!(
-            pong["gpu"],
+            before["gpu"],
             json!({"enabled": true, "backend": "lazy", "cycles_device": "METAL"})
         );
-        assert_eq!(gpu.ok("session.info", json!({}))["gpu"], pong["gpu"]);
+        assert!(before["gpu"].get("cache_fallback").is_none(), "{before}");
+        assert!(before.get("runtime_fs").is_none(), "{before}");
+
+        crate::handlers::gpu::set_reason("auto: a usable GPU device was found");
+        crate::handlers::session::set_runtime_fs(Some("nfs".into()));
+        crate::handlers::session::set_cache_fallback(
+            std::path::Path::new("/var/tmp/baku-cache"),
+            "the cache folder is read-only".into(),
+        );
+        let info = gpu.ok("session.info", json!({}));
+        assert_eq!(info["gpu"]["enabled"], true);
+        assert_eq!(info["gpu"]["reason"], "auto: a usable GPU device was found");
+        assert_eq!(
+            info["gpu"]["cache_fallback"],
+            json!({"root": "/var/tmp/baku-cache", "reason": "the cache folder is read-only"})
+        );
+        assert_eq!(info["runtime_fs"], "nfs");
+        // A ping says why too; the cache and the runtime folder are session.info's.
+        let pong = gpu.ok("session.ping", json!({}));
+        assert_eq!(pong["gpu"]["reason"], info["gpu"]["reason"]);
+        assert!(pong["gpu"].get("cache_fallback").is_none(), "{pong}");
+
+        // A separate renderer's measured state replaces the session's own view.
+        crate::handlers::gpu::renderer_state(
+            json!({"enabled": true, "backend": "METAL", "cycles_device": "METAL"}),
+            Some(4242),
+        );
+        let info = gpu.ok("session.info", json!({}));
+        assert_eq!(info["gpu"]["backend"], "METAL");
+        assert_eq!(info["gpu"]["worker_pid"], 4242);
+        assert_eq!(info["gpu"]["reason"], "auto: a usable GPU device was found");
     }
 
     #[test]
