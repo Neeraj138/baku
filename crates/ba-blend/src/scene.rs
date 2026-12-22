@@ -280,22 +280,7 @@ pub(crate) fn read_parent_inverse(v: Value<'_>) -> Mat4 {
     m
 }
 
-fn world_matrix(blend: &Blend<'_>, v: Value<'_>, path: &mut HashSet<u64>, depth: usize) -> Mat4 {
-    let local = local_matrix(v);
-    let parent = v.ptr("parent");
-    if parent == 0 || depth >= 64 {
-        return local;
-    }
-    let here = v.old();
-    if parent == here || path.contains(&parent) {
-        return local;
-    }
-    let Some(parent_value) = blend.get(parent).filter(|p| p.ty() == "Object") else {
-        return local;
-    };
-    path.insert(here);
-    let parent_world = world_matrix(blend, parent_value, path, depth + 1);
-    path.remove(&here);
+fn world_matrix(blend: &Blend<'_>, v: Value<'_>, path: &mut HashSet<u64>) -> Mat4 {
     // BKE solve_parenting: (parent * parentinv) * local, each entry adding
     // its four products as two pairs like `mul_m4_m4m4`.
     let mul = |a: &Mat4, b: &Mat4| -> Mat4 {
@@ -305,7 +290,27 @@ fn world_matrix(blend: &Blend<'_>, v: Value<'_>, path: &mut HashSet<u64>, depth:
             })
         })
     };
-    mul(&mul(&parent_world, &read_parent_inverse(v)), &local)
+    let mut chain = Vec::new();
+    let mut current = v;
+    let world = loop {
+        let local = local_matrix(current);
+        let parent = current.ptr("parent");
+        let here = current.old();
+        if parent == 0 || parent == here || path.contains(&parent) {
+            break local;
+        }
+        let Some(parent_value) = blend.get(parent).filter(|p| p.ty() == "Object") else {
+            break local;
+        };
+        path.insert(here);
+        chain.push((local, read_parent_inverse(current)));
+        current = parent_value;
+    };
+    let mut world = world;
+    for (local, parent_inverse) in chain.into_iter().rev() {
+        world = mul(&mul(&world, &parent_inverse), &local);
+    }
+    world
 }
 
 /// Object type from `Object.type`.
@@ -515,21 +520,14 @@ fn read_material_slots(blend: &Blend<'_>, v: Value<'_>) -> Vec<MaterialSlot> {
     if totcol <= 0 {
         return Vec::new();
     }
-    let obj_ptrs: Vec<u64> = v.pointers("mat").take(4096).collect();
+    let obj_ptrs: Vec<u64> = v.pointers("mat").collect();
     let matbits = v.data("matbits").unwrap_or_default();
     let data_value = v.follow("data");
     let data_ptrs: Vec<u64> = data_value
-        .map(|d| d.pointers("mat").take(4096).collect())
+        .map(|d| d.pointers("mat").collect())
         .unwrap_or_default();
-    let available = obj_ptrs
-        .len()
-        .max(data_ptrs.len())
-        .max(matbits.len())
-        .min(4096);
-    let count = usize::try_from(totcol)
-        .unwrap_or(available)
-        .min(available)
-        .min(4096);
+    let available = obj_ptrs.len().max(data_ptrs.len()).max(matbits.len());
+    let count = usize::try_from(totcol).unwrap_or(available).min(available);
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
         let obj_mat = obj_ptrs.get(index).copied().unwrap_or(0);
@@ -810,10 +808,7 @@ fn modifier_summary(v: Value<'_>) -> ModifierSummary {
 }
 
 fn read_modifiers(v: Value<'_>) -> Vec<ModifierSummary> {
-    v.list("modifiers")
-        .take(4096)
-        .map(modifier_summary)
-        .collect()
+    v.list("modifiers").map(modifier_summary).collect()
 }
 
 /// Typed object record copied from an `OB` block.
@@ -888,12 +883,46 @@ impl Object {
             [1.0; 3]
         };
         let rotmode = int_any(v, &["rotmode"], 1) as i32;
-        let bits = if v.field("visibility_flag").is_some() {
+        let raw_bits = if v.field("visibility_flag").is_some() {
             v.int("visibility_flag")
         } else {
             v.int("restrictflag")
         };
-        let visibility = Visibility::from_bits(bits);
+        let visibility = if file_version(blend) < (300, 17) {
+            let mut vis = Visibility::from_bits(raw_bits & 7);
+            let props = v.follow("id.properties");
+            let find_group = |gname: &str| {
+                props.and_then(|root| {
+                    root.list("data.group")
+                        .find(|p| p.int("type") == 6 && p.string("name") == gname)
+                })
+            };
+            let prop_bool = |grp: Option<Value<'_>>, key: &str, default: bool| -> bool {
+                grp.and_then(|g| g.list("data.group").find(|p| p.string("name") == key))
+                    .map_or(default, |p| p.int("data.val") != 0)
+            };
+            let cvis = find_group("cycles_visibility");
+            if cvis.is_some() {
+                vis.hide_camera = !prop_bool(cvis, "camera", true);
+                vis.hide_diffuse = !prop_bool(cvis, "diffuse", true);
+                vis.hide_glossy = !prop_bool(cvis, "glossy", true);
+                vis.hide_transmission = !prop_bool(cvis, "transmission", true);
+                vis.hide_volume_scatter = !prop_bool(cvis, "scatter", true);
+                vis.hide_shadow = !prop_bool(cvis, "shadow", true);
+            }
+            let cobj = find_group("cycles");
+            if cobj.is_some() {
+                vis.holdout = prop_bool(cobj, "is_holdout", false);
+                vis.shadow_catcher = prop_bool(cobj, "is_shadow_catcher", false);
+            }
+            if raw_type == 10 {
+                vis.hide_camera = true;
+                vis.shadow_catcher = true;
+            }
+            vis
+        } else {
+            Visibility::from_bits(raw_bits)
+        };
         let visible = visibility.viewport() && visibility.render();
         let data = v.ptr("data");
         let data_name = if data == 0 {
@@ -942,7 +971,7 @@ impl Object {
             -1
         };
         let mut path = HashSet::new();
-        let matrix_world = world_matrix(blend, v, &mut path, 0);
+        let matrix_world = world_matrix(blend, v, &mut path);
         Self {
             old,
             name,
@@ -1745,7 +1774,6 @@ impl<'a> Blend<'a> {
         let mut seen = HashSet::new();
         while let Some(node) = parent {
             if !seen.insert(node.old())
-                || seen.len() > 64
                 || node.ptr("id.lib") != 0
                 || node.ptr("adt") != 0
                 || node.ptr("constraints.first") != 0
@@ -1759,7 +1787,7 @@ impl<'a> Blend<'a> {
                 Some(node.follow("parent").filter(|v| v.ty() == "Object")?)
             };
         }
-        Some(world_matrix(self, v, &mut HashSet::new(), 0))
+        Some(world_matrix(self, v, &mut HashSet::new()))
     }
 
     /// Iterate typed cameras in file order.
@@ -1770,6 +1798,14 @@ impl<'a> Blend<'a> {
     /// Iterate typed lights in file order.
     pub fn lights(&self) -> impl Iterator<Item = Light> + '_ {
         self.ids("LA").map(Light::from_value)
+    }
+
+    /// Decode one light datablock by ID address.
+    pub fn light(&self, old: u64) -> Option<Light> {
+        let value = self
+            .get(old)
+            .filter(|v| matches!(v.ty(), "Light" | "Lamp"))?;
+        Some(Light::from_value(value))
     }
 
     /// Iterate typed worlds in file order.

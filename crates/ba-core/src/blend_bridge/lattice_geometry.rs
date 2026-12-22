@@ -13,9 +13,6 @@ use ba_blend::{
 };
 use glam::{Mat3, Mat4, Vec3, Vec4};
 
-const MAX_ELEMENTS: usize = 2_000_000;
-const MAX_LATTICE_POINTS: usize = 2_000_000;
-const MAX_WORK: usize = 128_000_000;
 const OB_LATTICE: i64 = 22;
 const LATTICE_INVERT_VGROUP: i64 = 1;
 const KEY_LINEAR: i64 = 0;
@@ -111,8 +108,8 @@ pub(in crate::blend_bridge) fn posed(
         return None;
     }
     if lattice_object.ptr("id.lib") != 0
-        || lattice_object.ptr("adt") != 0
         || lattice_object.ptr("constraints.first") != 0
+        || transform_driven(lattice_object)
     {
         return None;
     }
@@ -393,15 +390,12 @@ fn vertex_weights(lattice: Value<'_>, points: usize) -> Option<Vec<Vec<(i64, f32
     if lattice.ptr("dvert") == 0 {
         return Some(vec![Vec::new(); points]);
     }
-    // Weights are eight bytes each in the file, as for meshes.
-    let mut remaining = lattice.file().as_bytes().len() / 8;
     let mut out = Vec::with_capacity(points);
     for vertex in lattice.array("dvert").take(points) {
         if vertex.ty() != "MDeformVert" {
             return None;
         }
         let count = usize::try_from(vertex.int("totweight")).ok()?;
-        remaining = remaining.checked_sub(count)?;
         let weights: Vec<(i64, f32)> = vertex
             .array("dw")
             .take(count)
@@ -440,10 +434,85 @@ fn hook_falloff(falloff_type: i64, falloff: f32, falloff_sq: f32, force: f32, le
     fac * force
 }
 
-/// Apply a Lattice modifier to an authored mesh.
-///
-/// A modifier without a lattice object (or with a non-lattice object) is
-/// disabled and leaves the mesh unchanged, matching Blender's modifier check.
+/// Apply a Lattice modifier inside a modifier stack, using evaluated pose and world matrices.
+pub(super) fn apply_in_stack(
+    file: &Blend<'_>,
+    owner: &Object,
+    old: u64,
+    mesh: &Mesh,
+    nodes: &super::nodes_mesh::NodesContext,
+) -> Option<Mesh> {
+    if nodes.poses.is_empty() && nodes.worlds.is_empty() {
+        return apply(file, owner, old, mesh);
+    }
+    let value = file.get(old).filter(|v| v.ty() == "LatticeModifierData")?;
+    let flags = value.int("flag");
+    if flags & !LATTICE_INVERT_VGROUP != 0 {
+        return None;
+    }
+    let object_ptr = value.ptr("object");
+    if object_ptr == 0 {
+        return Some(mesh.clone());
+    }
+    let lattice_object = file.get(object_ptr).filter(|v| v.ty() == "Object")?;
+    if lattice_object.int("type") != OB_LATTICE {
+        return Some(mesh.clone());
+    }
+    let owner_world = nodes
+        .worlds
+        .get(&owner.old)
+        .copied()
+        .filter(|m| affine_mat4(*m))
+        .or_else(|| affine_matrix(&owner.matrix_world))?;
+    let lattice_world = nodes
+        .worlds
+        .get(&object_ptr)
+        .copied()
+        .filter(|m| affine_mat4(*m))
+        .or_else(|| {
+            file.object_world(object_ptr)
+                .and_then(|m| affine_matrix(&m))
+        })?;
+
+    let positions = if let Some(rig) = armature_of(lattice_object) {
+        let pose = nodes.poses.get(&rig)?;
+        let hooks = Hooks {
+            rig,
+            pose,
+            world: lattice_world,
+        };
+        deform_with_owner_world(
+            file,
+            value,
+            lattice_object,
+            mesh,
+            &mesh.positions,
+            owner_world,
+            lattice_world,
+            Some(&hooks),
+        )?
+    } else {
+        if lattice_object.list("modifiers").next().is_some() {
+            return None;
+        }
+        deform_with_owner_world(
+            file,
+            value,
+            lattice_object,
+            mesh,
+            &mesh.positions,
+            owner_world,
+            lattice_world,
+            None,
+        )?
+    };
+    let mut out = mesh.clone();
+    out.positions = positions;
+    out.custom_normals = None;
+    out.normals.clear();
+    Some(out)
+}
+
 pub(super) fn apply(file: &Blend<'_>, owner: &Object, old: u64, mesh: &Mesh) -> Option<Mesh> {
     let value = file.get(old)?;
     if value.ty() != "LatticeModifierData" {
@@ -495,6 +564,53 @@ fn deform(
     lattice_world: Mat4,
     hooks: Option<&Hooks<'_>>,
 ) -> Option<Vec<[f32; 3]>> {
+    // The owner has already been sampled for the current frame. A parent
+    // with a pose action is not a static reference, but ordinary object
+    // parenting still supplies a valid world transform here. Bone parents
+    // and object constraints are resolved later and cannot use this path.
+    let mut parent = file.get(owner.old)?;
+    let mut ancestors = std::collections::HashSet::new();
+    loop {
+        // The parent type only has a meaning with a parent.
+        if (parent.ptr("parent") != 0 && parent.int("partype") & 15 != 0)
+            || parent.list("constraints").any(constrains)
+            || parent.ptr("id.lib") != 0
+            || (hooks.is_some() && transform_driven(parent))
+        {
+            return None;
+        }
+        if parent.ptr("parent") == 0 {
+            break;
+        }
+        if !ancestors.insert(parent.old()) {
+            return None;
+        }
+        parent = parent.follow("parent").filter(|v| v.ty() == "Object")?;
+    }
+    let target_world = affine_matrix(&owner.matrix_world)?;
+    deform_with_owner_world(
+        file,
+        value,
+        lattice_object,
+        mesh,
+        positions,
+        target_world,
+        lattice_world,
+        hooks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deform_with_owner_world(
+    file: &Blend<'_>,
+    value: Value<'_>,
+    lattice_object: Value<'_>,
+    mesh: &Mesh,
+    positions: &[[f32; 3]],
+    target_world: Mat4,
+    lattice_world: Mat4,
+    hooks: Option<&Hooks<'_>>,
+) -> Option<Vec<[f32; 3]>> {
     let flags = value.int("flag");
     let strength = value.float("strength");
     if flags & !LATTICE_INVERT_VGROUP != 0 || !strength.is_finite() {
@@ -517,17 +633,14 @@ fn deform(
     let pntsu = lattice.int("pntsu");
     let pntsv = lattice.int("pntsv");
     let pntsw = lattice.int("pntsw");
-    if !(1..=MAX_LATTICE_POINTS as i64).contains(&pntsu)
-        || !(1..=MAX_LATTICE_POINTS as i64).contains(&pntsv)
-        || !(1..=MAX_LATTICE_POINTS as i64).contains(&pntsw)
-    {
+    if !(1..=64).contains(&pntsu) || !(1..=64).contains(&pntsv) || !(1..=64).contains(&pntsw) {
         return None;
     }
     let (pntsu, pntsv, pntsw) = (pntsu as usize, pntsv as usize, pntsw as usize);
     let total_points = pntsu
         .checked_mul(pntsv)
         .and_then(|n| n.checked_mul(pntsw))?;
-    if total_points == 0 || total_points > MAX_LATTICE_POINTS {
+    if total_points == 0 {
         return None;
     }
     let typeu = lattice.int("typeu");
@@ -571,14 +684,9 @@ fn deform(
         // keys. Do not bind vertex masks against the deformed object.
         use ba_anim::shape;
         let key = lattice.follow("key")?;
-        if key.ptr("adt") != 0
-            || usize::try_from(key.int("totkey"))
-                .ok()?
-                .checked_mul(total_points)?
-                > MAX_LATTICE_POINTS
-        {
-            return None;
-        }
+        usize::try_from(key.int("totkey"))
+            .ok()?
+            .checked_mul(total_points)?;
         let keys = shape::shape_keys(lattice).ok()??;
         if keys.blocks.iter().any(|b| !b.vertex_group.is_empty()) {
             return None;
@@ -604,44 +712,13 @@ fn deform(
         hooks.apply(lattice_object, lattice, &mut control)?;
     }
 
-    if positions.len() != mesh.positions.len()
-        || mesh.positions.len() > MAX_ELEMENTS
-        || mesh.corner_verts.len() > MAX_ELEMENTS
-        || mesh.face_offsets.len() > MAX_ELEMENTS
-    {
+    if positions.len() != mesh.positions.len() {
         return None;
     }
     if positions.iter().any(|p| p.iter().any(|v| !v.is_finite())) {
         return None;
     }
-    let work = mesh.positions.len().checked_mul(64)?;
-    if work > MAX_WORK {
-        return None;
-    }
 
-    // The owner has already been sampled for the current frame. A parent
-    // with a pose action is not a static reference, but ordinary object
-    // parenting still supplies a valid world transform here. Bone parents
-    // and object constraints are resolved later and cannot use this path.
-    let mut parent = file.get(owner.old)?;
-    for depth in 0..64 {
-        // The parent type only has a meaning with a parent.
-        if (parent.ptr("parent") != 0 && parent.int("partype") & 15 != 0)
-            || parent.list("constraints").any(constrains)
-            || parent.ptr("id.lib") != 0
-            || (hooks.is_some() && transform_driven(parent))
-        {
-            return None;
-        }
-        if parent.ptr("parent") == 0 {
-            break;
-        }
-        if depth == 63 {
-            return None;
-        }
-        parent = parent.follow("parent").filter(|v| v.ty() == "Object")?;
-    }
-    let target_world = affine_matrix(&owner.matrix_world)?;
     let inv_lattice = invert(lattice_world)?;
     let latmat = inv_lattice * target_world;
     if !latmat.is_finite() {

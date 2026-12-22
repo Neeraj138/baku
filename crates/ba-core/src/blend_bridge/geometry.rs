@@ -652,10 +652,11 @@ pub(super) fn colors(
         .collect();
     let mut loops = None;
     for color in &mesh.colors {
-        if lowered.attrs.len() == 16 || requested.is_empty() {
+        if requested.is_empty() {
             break;
         }
-        if !requested.remove(color.name.as_str())
+        if color.name.starts_with(".ba_")
+            || !requested.remove(color.name.as_str())
             || color.values.is_empty()
             || !color.values.iter().flatten().all(|v| v.is_finite())
         {
@@ -700,6 +701,31 @@ pub(super) fn colors(
                         .collect(),
                 )
             }
+            MeshDomain::Face if color.values.len() == mesh.face_count() => {
+                let mut bytes = Vec::with_capacity(lowered.indices.len() * 3 * 16);
+                let mut triangles = Vec::new();
+                let mut exact = true;
+                for (face_idx, pair) in mesh.face_offsets.windows(2).enumerate() {
+                    let start = pair[0] as usize;
+                    triangulate(
+                        (pair[1] - pair[0]) as usize,
+                        |i| lowered.positions[mesh.corner_verts[start + i] as usize],
+                        &mut triangles,
+                        &mut exact,
+                    )?;
+                    let c = color.values[face_idx];
+                    let cb: [[u8; 4]; 4] = c.map(color_bytes);
+                    for _ in 0..triangles.len() * 3 {
+                        for word in cb {
+                            bytes.extend_from_slice(&word);
+                        }
+                    }
+                }
+                if bytes.len() != lowered.indices.len() * 3 * 16 {
+                    continue;
+                }
+                (4, bytes)
+            }
             _ => continue,
         };
         lowered.attrs.push(Attribute {
@@ -716,6 +742,8 @@ pub(super) fn colors(
             data: scene.resources.raw(8, bytes)?,
         });
     }
+    lowered.attrs.sort_by_key(|a| a.name);
+    lowered.attrs.dedup_by_key(|a| a.name);
     Ok(())
 }
 
@@ -1226,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn triangulate_keeps_the_bounded_fallback_once_a_face_runs_out_of_work() {
+    fn triangulate_completes_stalled_ring_without_a_work_limit() {
         let pentagon = [
             [0., 0., 0.],
             [2., 0., 0.],
@@ -1238,8 +1266,6 @@ mod tests {
         let mut exact = true;
         triangulate(5, |i| pentagon[i], &mut triangles, &mut exact).unwrap();
         assert_eq!(triangles, [[4, 0, 1], [1, 2, 3], [1, 3, 4]]);
-        // Collinear corners under stacked ears in front of wound circles:
-        // every ear test walks the whole kd-tree and none succeeds.
         let mut stalled: Vec<[f32; 3]> = Vec::new();
         for i in 0..400 {
             let (high, middle) = (0.255 - i as f32 / 32768., 0.19 - i as f32 / 65536.);
@@ -1252,9 +1278,10 @@ mod tests {
             let (sin, cos) = (std::f32::consts::TAU * i as f32 / 390.).sin_cos();
             stalled.push([2. + 0.5 * cos, 3.5 + 0.5 * sin, 0.]);
         }
-        assert!(triangulate(stalled.len(), |i| stalled[i], &mut triangles, &mut exact).is_err());
-        assert!(!exact);
+        triangulate(stalled.len(), |i| stalled[i], &mut triangles, &mut exact).unwrap();
+        assert!(exact);
+        assert_eq!(triangles.len(), stalled.len() - 2);
         triangulate(5, |i| pentagon[i], &mut triangles, &mut exact).unwrap();
-        assert_eq!(triangles, [[0, 1, 2], [0, 2, 3], [0, 3, 4]]);
+        assert_eq!(triangles, [[4, 0, 1], [1, 2, 3], [1, 3, 4]]);
     }
 }

@@ -48,8 +48,8 @@ impl Default for InstanceLimits {
     fn default() -> Self {
         Self {
             max_depth: 8,
-            max_instances: 1_000_000,
-            max_work: 4_000_000,
+            max_instances: usize::MAX,
+            max_work: usize::MAX,
         }
     }
 }
@@ -113,6 +113,9 @@ pub struct Instance {
     pub visibility: Visibility,
     /// Index of the linked blend file that defines the source object (0 = root).
     pub file: usize,
+    /// Collection-cache positions from the root Empty to the member, one per level.
+    /// Blender hashes them innermost first into `DupliObject.random_id`.
+    pub indices: Vec<u32>,
 }
 
 impl Instance {
@@ -166,6 +169,20 @@ impl<'a> LinkedFiles<'a> {
         Some((loc.file, loc.old))
     }
 
+    /// Lexically resolved path of a graph file, relative to the root document directory.
+    pub fn path(&self, index: usize) -> Option<&str> {
+        self.libraries
+            .as_ref()?
+            .0
+            .file(index)
+            .map(|file| file.path.as_str())
+    }
+
+    /// Number of documents in this view (root plus loaded libraries).
+    pub fn document_count(&self) -> usize {
+        self.libraries.as_ref().map_or(1, |(_, files)| files.len())
+    }
+
     /// Resolve nested collection instances over this root and its linked files.
     pub fn collection_instances_with(
         &self,
@@ -214,76 +231,94 @@ impl<'a, 'r> CollectionReader<'a, 'r> {
         hidden_viewport: bool,
         hidden_select: bool,
     ) -> Result<()> {
-        let key = (file, old);
-        if self.path.len() >= 64 {
-            return Err(Error::Invalid("collection nesting limit"));
+        enum Task {
+            Enter(usize, u64, bool, bool, bool),
+            Exit((usize, u64)),
         }
-        if old == 0 || !self.path.insert(key) {
-            return Ok(());
-        }
-        let files = self.files;
-        let Some(collection) = files
-            .blend(file)
-            .and_then(|blend| blend.get(old))
-            .filter(|v| matches!(v.ty(), "Collection" | "Group"))
-        else {
-            self.path.remove(&key);
-            return Ok(());
-        };
-        let flag = collection.int("flag");
-        let hidden_render = hidden_render || (flag & COLLECTION_HIDE_RENDER != 0);
-        let hidden_viewport = hidden_viewport || (flag & COLLECTION_HIDE_VIEWPORT != 0);
-        let hidden_select = hidden_select || (flag & COLLECTION_HIDE_SELECT != 0);
+        let mut tasks = vec![Task::Enter(
+            file,
+            old,
+            hidden_render,
+            hidden_viewport,
+            hidden_select,
+        )];
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Exit(key) => {
+                    self.path.remove(&key);
+                }
+                Task::Enter(file, old, hidden_render, hidden_viewport, hidden_select) => {
+                    let key = (file, old);
+                    if old == 0 || self.path.contains(&key) {
+                        continue;
+                    }
+                    self.path.insert(key);
+                    let files = self.files;
+                    let Some(collection) = files
+                        .blend(file)
+                        .and_then(|blend| blend.get(old))
+                        .filter(|v| matches!(v.ty(), "Collection" | "Group"))
+                    else {
+                        self.path.remove(&key);
+                        continue;
+                    };
+                    let flag = collection.int("flag");
+                    let hidden_render = hidden_render || (flag & COLLECTION_HIDE_RENDER != 0);
+                    let hidden_viewport = hidden_viewport || (flag & COLLECTION_HIDE_VIEWPORT != 0);
+                    let hidden_select = hidden_select || (flag & COLLECTION_HIDE_SELECT != 0);
 
-        for link in collection.list("gobject") {
-            self.tick()?;
-            if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
-                continue;
-            }
-            let object = link.ptr("ob");
-            if object == 0 {
-                continue;
-            }
-            let Some(resolved) = files.resolve(file, object) else {
-                continue;
-            };
-            if let Some(&index) = self.index.get(&resolved) {
-                self.order[index].merge(hidden_render, hidden_viewport, hidden_select);
-            } else {
-                self.index.insert(resolved, self.order.len());
-                self.order.push(Member {
-                    file: resolved.0,
-                    old: resolved.1,
-                    hidden_render,
-                    hidden_viewport,
-                    hidden_select,
-                });
-            }
-        }
+                    for link in collection.list("gobject") {
+                        self.tick()?;
+                        if !matches!(link.ty(), "CollectionObject" | "GroupObject") {
+                            continue;
+                        }
+                        let object = link.ptr("ob");
+                        if object == 0 {
+                            continue;
+                        }
+                        let Some(resolved) = files.resolve(file, object) else {
+                            continue;
+                        };
+                        if let Some(&index) = self.index.get(&resolved) {
+                            self.order[index].merge(hidden_render, hidden_viewport, hidden_select);
+                        } else {
+                            self.index.insert(resolved, self.order.len());
+                            self.order.push(Member {
+                                file: resolved.0,
+                                old: resolved.1,
+                                hidden_render,
+                                hidden_viewport,
+                                hidden_select,
+                            });
+                        }
+                    }
 
-        let mut children = Vec::new();
-        for link in collection.list("children") {
-            self.tick()?;
-            if link.ty() != "CollectionChild" {
-                continue;
-            }
-            let child = link.ptr("collection");
-            if child != 0
-                && let Some(resolved) = files.resolve(file, child)
-            {
-                children.push(resolved);
+                    let mut children = Vec::new();
+                    for link in collection.list("children") {
+                        self.tick()?;
+                        if link.ty() != "CollectionChild" {
+                            continue;
+                        }
+                        let child = link.ptr("collection");
+                        if child != 0
+                            && let Some(resolved) = files.resolve(file, child)
+                        {
+                            children.push(resolved);
+                        }
+                    }
+                    tasks.push(Task::Exit(key));
+                    for (child_file, child) in children.into_iter().rev() {
+                        tasks.push(Task::Enter(
+                            child_file,
+                            child,
+                            hidden_render,
+                            hidden_viewport,
+                            hidden_select,
+                        ));
+                    }
+                }
             }
         }
-        for (child_file, child) in children {
-            self.visit(
-                child_file,
-                child,
-                hidden_render,
-                hidden_viewport,
-                hidden_select,
-            )?;
-        }
-        self.path.remove(&key);
         Ok(())
     }
 
@@ -294,6 +329,17 @@ impl<'a, 'r> CollectionReader<'a, 'r> {
             .ok_or(Error::Invalid("collection instance work limit exceeded"))?;
         Ok(())
     }
+}
+
+struct Walk {
+    path: Vec<u64>,
+    indices: Vec<u32>,
+}
+
+struct InstancePath {
+    path: Vec<u64>,
+    files: Vec<usize>,
+    indices: Vec<u32>,
 }
 
 struct Resolver<'a, 'r> {
@@ -331,8 +377,7 @@ impl<'a, 'r> Resolver<'a, 'r> {
         object: &Object,
         file: usize,
         matrix: Mat4,
-        path: Vec<u64>,
-        path_files: Vec<usize>,
+        path: InstancePath,
         visibility: Visibility,
     ) -> Result<()> {
         if self.instances.len() >= self.limits.max_instances {
@@ -355,10 +400,11 @@ impl<'a, 'r> Resolver<'a, 'r> {
         self.instances.push(Instance {
             object,
             matrix,
-            path,
-            path_files,
+            path: path.path,
+            path_files: path.files,
             visibility,
             file,
+            indices: path.indices,
         });
         Ok(())
     }
@@ -401,14 +447,14 @@ impl<'a, 'r> Resolver<'a, 'r> {
         empty: &Object,
         file: usize,
         prefix: &Mat4,
-        path: &mut Vec<u64>,
+        walk: &mut Walk,
         stack: &mut Vec<(usize, u64)>,
         inherited: Visibility,
     ) -> Result<()> {
         if !empty.is_collection_instance() || stack.contains(&(file, empty.old)) {
             return Ok(());
         }
-        if stack.len() >= self.limits.max_depth.min(64) {
+        if stack.len() >= self.limits.max_depth {
             return Ok(());
         }
         let collection_raw = empty.instance_collection;
@@ -440,9 +486,9 @@ impl<'a, 'r> Resolver<'a, 'r> {
         self.work = reader.budget;
 
         stack.push((file, empty.old));
-        path.push(empty.old);
-        path.push(collection_raw);
-        for member in reader.order {
+        walk.path.push(empty.old);
+        walk.path.push(collection_raw);
+        for (member_index, member) in reader.order.into_iter().enumerate() {
             self.tick_work()?;
             let Some(source) = self.object_at(member.file, member.old) else {
                 continue;
@@ -456,26 +502,32 @@ impl<'a, 'r> Resolver<'a, 'r> {
             }
             let visibility = self.effective_visibility(&source, member, &inherited);
             let matrix = mat4_mul(&source.matrix_world, &space);
-            let mut instance_path = path.clone();
+            let mut instance_path = walk.path.clone();
             instance_path.push(source.old);
             let path_files = stack
                 .iter()
                 .flat_map(|&(f, _)| [f, f])
                 .chain(std::iter::once(member.file))
                 .collect();
+            let index = u32::try_from(member_index).unwrap_or(u32::MAX);
+            walk.indices.push(index);
             self.push(
                 &source,
                 member.file,
                 matrix,
-                instance_path,
-                path_files,
+                InstancePath {
+                    path: instance_path,
+                    files: path_files,
+                    indices: walk.indices.clone(),
+                },
                 visibility,
             )?;
             if source.is_collection_instance() {
-                self.expand_empty(&source, member.file, &space, path, stack, visibility)?;
+                self.expand_empty(&source, member.file, &space, walk, stack, visibility)?;
             }
+            walk.indices.pop();
         }
-        path.truncate(path.len().saturating_sub(2));
+        walk.path.truncate(walk.path.len().saturating_sub(2));
         stack.pop();
         Ok(())
     }
@@ -499,7 +551,10 @@ fn resolve_all(
         work: limits.max_work,
         instances: Vec::new(),
     };
-    let mut path = Vec::new();
+    let mut walk = Walk {
+        path: Vec::new(),
+        indices: Vec::new(),
+    };
     let mut stack = Vec::new();
     let root_objects: Vec<(u64, Visibility, bool)> = objects
         .iter()
@@ -523,7 +578,7 @@ fn resolve_all(
             &object,
             0,
             &mat4_identity(),
-            &mut path,
+            &mut walk,
             &mut stack,
             visibility,
         )?;

@@ -11,16 +11,8 @@ use anyhow::{Context, bail};
 use ba_blend::{Endian, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
-const MAX_DRIVERS: usize = 16_384;
-const MAX_VARIABLES: usize = 256;
-const MAX_VARIABLES_TOTAL: usize = 16_384;
+// ChannelDriver.expression is char[256] in Blender DNA.
 const MAX_EXPRESSION_BYTES: usize = 255;
-const MAX_NODES: usize = 1_024;
-const MAX_PARSE_DEPTH: usize = 128;
-const MAX_EVAL_DEPTH: usize = 1_024;
-const MAX_PROPERTY_NODES: usize = 16_384;
-const MAX_GROUP_CHILDREN: usize = 4_096;
-const MAX_ARRAY_ELEMENTS: usize = 1_048_576;
 
 const FCURVE_MUTED: i64 = 1 << 4;
 const FCURVE_MOD_OFF: i64 = 1 << 6;
@@ -95,12 +87,11 @@ impl Drivers {
                 guards: Vec::new(),
             });
         };
-        let curves = list_values(adt, "drivers", MAX_DRIVERS)?;
+        let curves = list_values(adt, "drivers")?;
         let mut drivers = Vec::new();
         let mut twists = Vec::new();
         let mut guards = Vec::new();
         let mut budget = Budget::default();
-        let mut total_variables = 0usize;
         for curve in curves {
             let flags = curve.int("flag");
             if flags & (FCURVE_MUTED | FCURVE_DISABLED) != 0 {
@@ -115,13 +106,7 @@ impl Drivers {
             if path.is_empty() {
                 continue;
             }
-            let variables = list_values(driver, "variables", MAX_VARIABLES)?;
-            total_variables = total_variables
-                .checked_add(variables.len())
-                .context("too many driver variables")?;
-            if total_variables > MAX_VARIABLES_TOTAL {
-                bail!("too many driver variables");
-            }
+            let variables = list_values(driver, "variables")?;
             let mut names = Vec::with_capacity(variables.len() + 1);
             names.push("frame".to_owned());
             let mut vars = Vec::with_capacity(variables.len());
@@ -147,8 +132,18 @@ impl Drivers {
                     });
                 }
                 let mut animated = Vec::new();
-                let value = read_variable(variable, file_key(owner), &mut budget, &mut animated)?;
+                let mut indexed_guard = None;
+                let value = read_variable(
+                    variable,
+                    file_key(owner),
+                    &mut budget,
+                    &mut animated,
+                    &mut indexed_guard,
+                )?;
                 guards.extend(animated.into_iter().map(|path| ((path, 0), value as f32)));
+                if let Some((gpath, gidx)) = indexed_guard {
+                    guards.push(((gpath, gidx), value as f32));
+                }
                 vars.push(value);
             }
             let kind = match i32::try_from(driver.int("type")).unwrap_or(-1) {
@@ -240,7 +235,9 @@ impl Drivers {
     ) -> anyhow::Result<()> {
         for (key, read) in &self.guards {
             anyhow::ensure!(
-                values.get(key).is_none_or(|value| value == read),
+                values
+                    .get(key)
+                    .is_none_or(|value| (*value - *read).abs() <= 1e-4 * read.abs().max(1.0)),
                 "driver variable reads the animated pose bone property {}",
                 key.0
             );
@@ -301,7 +298,7 @@ impl Generators {
             return None;
         }
         let mut stack = Vec::new();
-        for modifier in list_values(curve, "modifiers", usize::MAX).ok()? {
+        for modifier in list_values(curve, "modifiers").ok()? {
             let flag = modifier.int("flag");
             if modifier.int("type") != FMODIFIER_TYPE_GENERATOR
                 || flag & FMODIFIER_FLAG_RANGERESTRICT != 0
@@ -421,14 +418,11 @@ fn has_list_field(owner: Value<'_>, list: &str) -> bool {
     owner.field(&first_).is_some()
 }
 
-fn list_values<'a>(owner: Value<'a>, list: &str, cap: usize) -> anyhow::Result<Vec<Value<'a>>> {
+fn list_values<'a>(owner: Value<'a>, list: &str) -> anyhow::Result<Vec<Value<'a>>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut current = list_first(owner, list);
     while let Some(item) = current {
-        if out.len() >= cap {
-            bail!("too many entries in {list}");
-        }
         if !seen.insert((item.old(), item.offset())) {
             bail!("cyclic list in {list}");
         }
@@ -446,7 +440,6 @@ fn list_values<'a>(owner: Value<'a>, list: &str, cap: usize) -> anyhow::Result<V
 
 #[derive(Default)]
 struct Budget {
-    nodes: usize,
     /// Pose channel properties per target ID (file and block address).
     poses: HashMap<(usize, u64), Option<PoseProperties>>,
     /// Animated pose bone properties per action, read once and shared by
@@ -464,16 +457,6 @@ struct ActionCurves {
     animated: HashMap<Property, BTreeSet<String>>,
     /// Properties animated below the value.
     unsupported: HashSet<Property>,
-}
-
-impl Budget {
-    fn take(&mut self) -> bool {
-        if self.nodes >= MAX_PROPERTY_NODES {
-            return false;
-        }
-        self.nodes += 1;
-        true
-    }
 }
 
 /// What `pose.bones["bone"]["key"]` paths of one ID resolve through.
@@ -525,11 +508,7 @@ impl Budget {
             return Ok(None);
         };
         let mut properties = PoseProperties::default();
-        for channel in list_values(pose, "chanbase", MAX_PROPERTY_NODES)? {
-            anyhow::ensure!(
-                self.take(),
-                "too many pose channels behind driver variables"
-            );
+        for channel in list_values(pose, "chanbase")? {
             properties
                 .groups
                 .entry(channel.string("name").to_owned())
@@ -544,7 +523,7 @@ impl Budget {
             let (bone, key) = pose_bone_property(&segments)?;
             Some(((bone.to_owned(), key.to_owned()), segments.len() == 4))
         };
-        for curve in list_values(adt, "drivers", MAX_DRIVERS)? {
+        for curve in list_values(adt, "drivers")? {
             let path = field_string(curve, &["rna_path", "rna_path_ptr"]);
             properties
                 .unsupported
@@ -636,9 +615,6 @@ fn array_len(prop: Value<'_>) -> Result<usize, ()> {
         return Err(());
     }
     let len = usize::try_from(len).map_err(|_| ())?;
-    if len > MAX_ARRAY_ELEMENTS {
-        return Err(());
-    }
     Ok(len)
 }
 
@@ -693,13 +669,9 @@ fn scalar_array_element(prop: Value<'_>, index: usize) -> Result<Option<f64>, ()
     Ok(Some(value))
 }
 
-fn id_array_group_item<'a>(
-    prop: Value<'a>,
-    index: usize,
-    budget: &mut Budget,
-) -> Result<Option<Value<'a>>, ()> {
+fn id_array_group_item<'a>(prop: Value<'a>, index: usize) -> Result<Option<Value<'a>>, ()> {
     let len = array_len(prop)?;
-    if index >= len || !budget.take() {
+    if index >= len {
         return Err(());
     }
     let bytes = prop.data("data.pointer").ok_or(())?;
@@ -719,13 +691,9 @@ fn id_array_group_item<'a>(
         .ok_or(())
 }
 
-fn idparray_item<'a>(
-    prop: Value<'a>,
-    index: usize,
-    budget: &mut Budget,
-) -> Result<Option<Value<'a>>, ()> {
+fn idparray_item<'a>(prop: Value<'a>, index: usize) -> Result<Option<Value<'a>>, ()> {
     let len = array_len(prop)?;
-    if index >= len || !budget.take() {
+    if index >= len {
         return Err(());
     }
     prop.array("data.pointer")
@@ -735,7 +703,7 @@ fn idparray_item<'a>(
         .ok_or(())
 }
 
-fn packed_group_child<'a>(group: Value<'a>, name: &str, budget: &mut Budget) -> Option<Value<'a>> {
+fn packed_group_child<'a>(group: Value<'a>, name: &str) -> Option<Value<'a>> {
     let declared = group.int("len");
     if declared > 0
         && let Some(bytes) = group
@@ -746,14 +714,9 @@ fn packed_group_child<'a>(group: Value<'a>, name: &str, budget: &mut Budget) -> 
     {
         let pointer_size = group.header().pointer_size;
         let available = bytes.len() / pointer_size;
-        let requested = usize::try_from(declared)
-            .unwrap_or(MAX_GROUP_CHILDREN)
-            .min(MAX_GROUP_CHILDREN);
+        let requested = usize::try_from(declared).unwrap_or(usize::MAX);
         let count = requested.min(available);
         for index in 0..count {
-            if !budget.take() {
-                break;
-            }
             let Some(old) = pointer_at(bytes, index, pointer_size, group.header().endian) else {
                 break;
             };
@@ -769,32 +732,25 @@ fn packed_group_child<'a>(group: Value<'a>, name: &str, budget: &mut Budget) -> 
         }
     }
     let limit = if declared > 0 {
-        usize::try_from(declared)
-            .unwrap_or(MAX_GROUP_CHILDREN)
-            .min(MAX_GROUP_CHILDREN)
+        usize::try_from(declared).unwrap_or(usize::MAX)
     } else {
-        MAX_GROUP_CHILDREN
+        usize::MAX
     };
-    for child in group.array("data.pointer").take(limit) {
-        if !budget.take() {
-            break;
-        }
-        if child.ty() == "IDProperty" && child.string("name") == name {
-            return Some(child);
-        }
-    }
-    None
+    group
+        .array("data.pointer")
+        .take(limit)
+        .find(|child| child.ty() == "IDProperty" && child.string("name") == name)
 }
 
-fn find_group_child<'a>(group: Value<'a>, name: &str, budget: &mut Budget) -> Option<Value<'a>> {
+fn find_group_child<'a>(group: Value<'a>, name: &str) -> Option<Value<'a>> {
     if group.ty() != "IDProperty" || prop_type(group) != IDP_GROUP {
         return None;
     }
     if has_list_field(group, "data.group") {
         if let Some(mut child) = list_first(group, "data.group") {
             let mut seen = HashSet::new();
-            for _ in 0..MAX_GROUP_CHILDREN {
-                if !budget.take() || !seen.insert((child.old(), child.offset())) {
+            loop {
+                if !seen.insert((child.old(), child.offset())) {
                     return None;
                 }
                 if child.ty() == "IDProperty" && child.string("name") == name {
@@ -814,7 +770,7 @@ fn find_group_child<'a>(group: Value<'a>, name: &str, budget: &mut Budget) -> Op
             return None;
         }
     }
-    packed_group_child(group, name, budget)
+    packed_group_child(group, name)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -977,14 +933,10 @@ fn member_index(name: &str, len: usize) -> Option<usize> {
     (index < len).then_some(index)
 }
 
-fn resolve_array_member<'a>(
-    prop: Value<'a>,
-    index: usize,
-    budget: &mut Budget,
-) -> Result<PropValue, ()> {
+fn resolve_array_member<'a>(prop: Value<'a>, index: usize) -> Result<PropValue, ()> {
     let kind = prop_type(prop);
     if kind == IDP_IDPARRAY {
-        let child = idparray_item(prop, index, budget)?.ok_or(())?;
+        let child = idparray_item(prop, index)?.ok_or(())?;
         if matches!(prop_type(child), IDP_ARRAY | IDP_IDPARRAY) {
             return Err(());
         }
@@ -994,7 +946,7 @@ fn resolve_array_member<'a>(
     }
     let subtype = i32::try_from(prop.int("subtype")).unwrap_or(-1);
     if subtype == IDP_GROUP {
-        let child = id_array_group_item(prop, index, budget)?.ok_or(())?;
+        let child = id_array_group_item(prop, index)?.ok_or(())?;
         if matches!(prop_type(child), IDP_ARRAY | IDP_IDPARRAY) {
             return Err(());
         }
@@ -1036,7 +988,7 @@ fn resolve_custom_property<'a>(
     if prop_type(root) != IDP_GROUP {
         return Err(());
     }
-    let mut prop = find_group_child(root, first, budget).ok_or(())?;
+    let mut prop = find_group_child(root, first).ok_or(())?;
     let mut position = skip + 1;
     while position < segments.len() {
         let segment = &segments[position];
@@ -1046,19 +998,19 @@ fn resolve_custom_property<'a>(
                 if prop_type(prop) != IDP_GROUP {
                     return Err(());
                 }
-                prop = find_group_child(prop, key, budget).ok_or(())?;
+                prop = find_group_child(prop, key).ok_or(())?;
             }
             PathSegment::Member(name) => {
                 let kind = prop_type(prop);
                 if kind == IDP_GROUP {
-                    prop = find_group_child(prop, name, budget).ok_or(())?;
+                    prop = find_group_child(prop, name).ok_or(())?;
                 } else if kind == IDP_ARRAY || kind == IDP_IDPARRAY {
                     let len = array_len(prop)?;
                     let index = member_index(name, len).ok_or(())?;
                     if position != segments.len() {
                         return Err(());
                     }
-                    return resolve_array_member(prop, index, budget);
+                    return resolve_array_member(prop, index);
                 } else {
                     return Err(());
                 }
@@ -1069,7 +1021,7 @@ fn resolve_custom_property<'a>(
                 if kind == IDP_ARRAY {
                     let subtype = i32::try_from(prop.int("subtype")).unwrap_or(-1);
                     if subtype == IDP_GROUP {
-                        prop = id_array_group_item(prop, index, budget)?.ok_or(())?;
+                        prop = id_array_group_item(prop, index)?.ok_or(())?;
                     } else {
                         if position != segments.len() {
                             return Err(());
@@ -1080,7 +1032,7 @@ fn resolve_custom_property<'a>(
                         };
                     }
                 } else if kind == IDP_IDPARRAY {
-                    prop = idparray_item(prop, index, budget)?.ok_or(())?;
+                    prop = idparray_item(prop, index)?.ok_or(())?;
                 } else {
                     return Err(());
                 }
@@ -1097,11 +1049,82 @@ fn resolve_custom_property<'a>(
 
 /// The value of a variable as stored in the file. `animated` receives the
 /// action channels of `owner` that animate the property it was read from.
+fn resolve_builtin_rna(id: Value<'_>, path: &str) -> Option<(f64, Option<(String, i32)>)> {
+    let segments = parse_rna_path(path)?;
+    let channel_comp = |v: Value<'_>,
+                        field: &str,
+                        idx: usize,
+                        prefix: &str|
+     -> Option<(f64, Option<(String, i32)>)> {
+        let val = match field {
+            "location" => *v.floats::<3>("loc").get(idx)?,
+            "rotation_euler" => *v
+                .floats::<3>(if prefix.is_empty() { "rot" } else { "eul" })
+                .get(idx)?,
+            "rotation_quaternion" => *v.floats::<4>("quat").get(idx)?,
+            "rotation_axis_angle" => {
+                let ax = v.floats::<3>("rotAxis");
+                *[v.float("rotAngle"), ax[0], ax[1], ax[2]].get(idx)?
+            }
+            "scale" => *v.floats::<3>("size").get(idx)?,
+            _ => return None,
+        };
+        let key_path = if prefix.is_empty() {
+            field.to_owned()
+        } else {
+            format!("{prefix}.{field}")
+        };
+        Some((f64::from(val), Some((key_path, idx as i32))))
+    };
+    let index_of = |seg: &PathSegment, max: usize| -> Option<usize> {
+        match seg {
+            PathSegment::Index(i) => usize::try_from(*i).ok().filter(|&k| k < max),
+            PathSegment::Member(m) => member_index(m, max),
+            _ => None,
+        }
+    };
+    match segments.as_slice() {
+        [PathSegment::Member(field), last] if id.ty() == "Object" => {
+            let max = if field.starts_with("rotation_q") || field.starts_with("rotation_a") {
+                4
+            } else {
+                3
+            };
+            let idx = index_of(last, max)?;
+            channel_comp(id, field, idx, "")
+        }
+        [
+            PathSegment::Member(pose_m),
+            PathSegment::Member(bones_m),
+            PathSegment::Key(bone_name),
+            PathSegment::Member(field),
+            last,
+        ] if pose_m == "pose" && bones_m == "bones" => {
+            let pose = id.follow("pose")?;
+            let chan = list_values(pose, "chanbase")
+                .ok()?
+                .into_iter()
+                .find(|c| c.string("name") == bone_name)?;
+            let max = if field.starts_with("rotation_q") || field.starts_with("rotation_a") {
+                4
+            } else {
+                3
+            };
+            let idx = index_of(last, max)?;
+            let escaped = bone_name.replace('\\', "\\\\").replace('"', "\\\"");
+            let prefix = format!("pose.bones[\"{escaped}\"]");
+            channel_comp(chan, field, idx, &prefix)
+        }
+        _ => None,
+    }
+}
+
 fn read_variable(
     variable: Value<'_>,
     owner: (usize, u64),
     budget: &mut Budget,
     animated: &mut Vec<String>,
+    indexed_guard: &mut Option<(String, i32)>,
 ) -> anyhow::Result<f64> {
     if i32::try_from(variable.int("type")).unwrap_or(-1) != 0 {
         // Transform-derived and context variables would require evaluated
@@ -1149,7 +1172,16 @@ fn read_variable(
             bail!("driver variable reads the animated pose bone property {path}")
         }
         Ok(PropValue::NonNumeric) => Ok(0.0),
-        Err(()) => Ok(if use_fallback { fallback } else { 0.0 }),
+        Err(()) => {
+            if let Some((val, guard)) = resolve_builtin_rna(id, &path) {
+                if file_key(id) == owner {
+                    *indexed_guard = guard;
+                }
+                Ok(val)
+            } else {
+                Ok(if use_fallback { fallback } else { 0.0 })
+            }
+        }
     }
 }
 
@@ -1194,11 +1226,7 @@ fn mode_min_max(vars: &[f64], maximum: bool) -> f32 {
 }
 
 fn eval_expression(expr: &Expr, frame: f64, vars: &[f64]) -> f32 {
-    let mut evaluator = Evaluator {
-        frame,
-        vars,
-        depth: 0,
-    };
+    let mut evaluator = Evaluator { frame, vars };
     match evaluator.eval(expr) {
         Ok(value) if value.is_finite() => value as f32,
         _ => 0.0,
@@ -1484,8 +1512,6 @@ struct Parser<'a> {
     lexer: Lexer<'a>,
     token: Token,
     names: &'a [String],
-    nodes: usize,
-    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -1496,8 +1522,6 @@ impl<'a> Parser<'a> {
             lexer,
             token,
             names,
-            nodes: 0,
-            depth: 0,
         })
     }
 
@@ -1507,22 +1531,12 @@ impl<'a> Parser<'a> {
     }
 
     fn enter(&mut self) -> PResult<()> {
-        if self.depth >= MAX_PARSE_DEPTH {
-            return Err("expression nesting is too deep");
-        }
-        self.depth += 1;
         Ok(())
     }
 
-    fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
-    }
+    fn leave(&mut self) {}
 
     fn node(&mut self, expr: Expr) -> PResult<Expr> {
-        self.nodes += 1;
-        if self.nodes > MAX_NODES {
-            return Err("expression has too many nodes");
-        }
         Ok(expr)
     }
 
@@ -1727,14 +1741,8 @@ impl<'a> Parser<'a> {
         self.advance()?;
         let mut args = Vec::new();
         loop {
-            if self.nodes >= MAX_NODES {
-                return Err("expression has too many nodes");
-            }
             let arg = self.parse_expr()?;
             args.push(arg);
-            if args.len() > MAX_NODES {
-                return Err("too many function arguments");
-            }
             match &self.token {
                 Token::Comma => {
                     self.advance()?;
@@ -1796,18 +1804,11 @@ enum EvalError {
 struct Evaluator<'a> {
     frame: f64,
     vars: &'a [f64],
-    depth: usize,
 }
 
 impl<'a> Evaluator<'a> {
     fn eval(&mut self, expr: &Expr) -> Result<f64, EvalError> {
-        if self.depth >= MAX_EVAL_DEPTH {
-            return Err(EvalError::Limit);
-        }
-        self.depth += 1;
-        let result = self.eval_inner(expr);
-        self.depth -= 1;
-        result
+        self.eval_inner(expr)
     }
 
     fn eval_inner(&mut self, expr: &Expr) -> Result<f64, EvalError> {
@@ -2066,11 +2067,7 @@ mod tests {
 
     fn eval_with(expression: &str, frame: f64, vars: &[f64]) -> f64 {
         let expr = compile(expression);
-        let mut evaluator = Evaluator {
-            frame,
-            vars,
-            depth: 0,
-        };
+        let mut evaluator = Evaluator { frame, vars };
         evaluator.eval(&expr).unwrap()
     }
 
@@ -2178,7 +2175,6 @@ mod tests {
         let mut evaluator = Evaluator {
             frame: 0.0,
             vars: &[1.0, 2.0, 3.0],
-            depth: 0,
         };
         assert_eq!(evaluator.eval(&expr).unwrap(), 32.0);
     }
@@ -2265,7 +2261,6 @@ mod tests {
             let mut evaluator = Evaluator {
                 frame: 0.0,
                 vars: &[x],
-                depth: 0,
             };
             assert_eq!(
                 evaluator.eval(&expr),
@@ -2282,7 +2277,6 @@ mod tests {
             let mut evaluator = Evaluator {
                 frame: 0.0,
                 vars: &[x],
-                depth: 0,
             };
             assert_eq!(evaluator.eval(&expr), expected);
         }

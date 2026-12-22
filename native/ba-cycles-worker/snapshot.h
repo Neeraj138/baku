@@ -35,6 +35,13 @@ struct Settings {
   CyclesProfile profile;
 };
 
+struct ParticleHairAsset {
+  Id entity{}, material{};
+  Hash hash{};
+  uint8_t shape = 0;
+  uint32_t curves = 0, keys = 0;
+  Bytes body;
+};
 using Directory = std::map<Id, Hash>;
 static Directory directory(Store &store, Hash h, bool assets = false)
 {
@@ -152,6 +159,10 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
     result.sky.assign(data.begin(), data.end());
     return result;
   }
+  if (starts(data, "BAIES001")) {
+    result.ies.assign(data.begin() + 8, data.end());
+    return result;
+  }
   if (starts(data, "BAALPH01")) {
     Reader r{data.subspan(8)};
     result.alpha = r.u32();
@@ -249,16 +260,40 @@ static Entities entities(Store &store, Hash h)
       require(visibility < 64 && r.u32() <= 1, "unsupported entity flags");
       Instance instance{r.matrix(), visibility, r.hash()};
       if (auto attrs = r.hash(); attrs != Hash{}) {
-        auto attr = store.get(attrs, 5, 1, 80);
-        auto label = store.get(attr.hash(), 14);
-        require(store.extended_registry && label.u32() == 1 && label.text() == "color" &&
-                    attr.u16() == 9 && attr.u16() == 8 && !attr.u16() && !attr.u16() &&
-                    attr.u64() == 1, "unsupported instance attribute");
-        label.end();
-        auto color = store.stream(attr.hash(), 8, 1);
-        for (auto &channel : instance.color)
-          channel = color.f32();
-        attr.end();
+        require(store.extended_registry, "unsupported instance attribute");
+        auto records = store.get(attrs, 5, 1, 80);
+        while (!records.bytes.empty()) {
+          auto label = store.get(records.hash(), 14);
+          require(label.u32() == 1, "invalid instance attribute name");
+          const auto name = label.text();
+          label.end();
+          const auto domain = records.u16(), format = records.u16();
+          const auto semantic = records.u16(), flags = records.u16();
+          const auto count = records.u64();
+          const auto data = records.hash();
+          require(domain == 9 && format == 8 && !semantic && !flags && count == 1,
+                  "unsupported instance attribute layout");
+          auto stream = store.stream(data, 8, 1);
+          if (name == "color") {
+            for (auto &channel : instance.color)
+              channel = stream.f32();
+          }
+          else if (name == "dupli") {
+            const auto low = stream.f32(), high = stream.f32();
+            require(low >= 0 && low <= 65535 && high >= 0 && high <= 65535,
+                    "invalid instance dupli id");
+            instance.random_id = uint32_t(low) | (uint32_t(high) << 16);
+            instance.has_random_id = true;
+            instance.dupli_generated = {-0.5f, -0.5f, -0.5f};
+            stream.f32();
+            stream.f32();
+          }
+          else {
+            require(false, "unsupported instance attribute");
+          }
+          stream.end();
+        }
+        records.end();
       }
       if (auto name = r.hash(); name != Hash{}) {
         auto table = store.get(name, 14);
@@ -307,6 +342,17 @@ struct Sync {
   std::map<Id, Graph> graphs;
   std::map<Id, Shape> shapes;
   std::map<Id, Actor> objects, lights;
+  std::map<Id, Graph> light_graphs;
+  struct ParticleHair {
+    Hash hash{};
+    Id entity{}, material{};
+    uint8_t shape = 0;
+    ccl::Hair *node = nullptr;
+    ccl::Object *object = nullptr;
+    Instance pose{};
+    bool has_object = false, active = false;
+  };
+  std::map<Id, ParticleHair> particle_hair;
   // Cycles doesn't support shader deletion. Reuse vacated slots.
   std::vector<ccl::Shader *> spare;
   Assets images;
@@ -475,7 +521,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   const auto deform = r.hash();
   r.end();
   require(!flags || !m.n.empty(), "missing corner normals");
-  require(!m.material.empty() && !m.flags.empty(), "missing triangle material or flags");
+  require(!t || (!m.material.empty() && !m.flags.empty()), "missing triangle material or flags");
   if (deform != Hash{} || keys)
     sample = nullptr;
   // Rehydrate the original center and normals when a source sample
@@ -650,8 +696,20 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   Matrix authored{}, evaluated{};
   std::map<Hash, Bytes> grids;
   std::map<std::pair<Hash,Hash>,StrandKeys> strands;
+  std::map<Id, ParticleHairAsset> particle_hair_assets;
+  std::map<Id, uint32_t> actor_order;
   for (auto &[id, h] : images) {
     auto data = store.get(h, 13).bytes;
+    if (data.size() >= 12 && std::equal(data.begin(), data.begin() + 8, "BAORD001")) {
+      Reader ord{data.subspan(8)};
+      const auto cnt = ord.u32();
+      require(ord.bytes.size() == uint64_t(cnt) * 16, "invalid object order table");
+      for (uint32_t rank_i = 0; rank_i < cnt; ++rank_i) {
+        actor_order.try_emplace(ord.id(), rank_i);
+      }
+      ord.end();
+      continue;
+    }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAHAIR01")) {
       Reader keys{data.subspan(8)};
       const auto p = keys.hash(), t = keys.hash();
@@ -665,6 +723,21 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAHAIR02")) {
       imported.read_curves({data.subspan(8)});
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAPHAR01")) {
+      Reader ph{data.subspan(8)};
+      const auto entity = ph.id(), material = ph.id();
+      const auto shape = ph.u8();
+      ph.take(3);
+      const auto curves = ph.u32(), keys = ph.u32();
+      require(shape < ccl::CURVE_NUM_SHAPE_TYPES && curves && keys <= INT32_MAX &&
+                  curves <= keys / 2 &&
+                  ph.bytes.size() >=
+                      uint64_t(keys) * 16 + (uint64_t(curves) + 1) * 4 + 4 + uint64_t(curves) * 12,
+              "invalid particle hair asset");
+      require(particle_hair_assets.emplace(id, ParticleHairAsset{entity, material, h, shape, curves, keys, ph.bytes}).second,
+              "duplicate particle hair asset");
       continue;
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BACAM001")) {
@@ -798,6 +871,10 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   for (auto &[id, h] : graphs)
     materials.emplace(id, sync.graph(scene, store, h, sync.graphs[id], assets, false, same_assets));
   require(shapes.size() == objects.meshes.size(), "unbound geometry");
+  if (imported.has_curves) {
+    scene.params.hair_shape = ccl::CurveShapeType(imported.shape);
+    scene.params.hair_subdivisions = imported.subdivisions;
+  }
   // Blender background renders bake single-user meshes into world space.
   // Reproduce that rounding and emitter sampling for imported jobs. Native
   // live jobs and external leases keep local-space, refittable BLASes.
@@ -932,6 +1009,62 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     return true;
   });
 
+  for (auto &[asset_id, asset] : particle_hair_assets) {
+    auto &slot = sync.particle_hair[asset_id];
+    slot.active = true;
+    const bool rebuild = !slot.node || slot.hash != asset.hash || slot.shape != asset.shape ||
+                         slot.entity != asset.entity || slot.material != asset.material;
+    const bool shader_changed = !slot.node || changes.shaders || slot.material != asset.material;
+    if (rebuild || shader_changed) {
+      auto mat = materials.find(asset.material);
+      require(mat != materials.end(), "missing particle hair material");
+      Reader r{asset.body};
+      sync_particle_hair(scene, r, slot.node, mat->second.shader, rebuild, shader_changed,
+                         asset.shape, asset.curves, asset.keys);
+      slot.hash = asset.hash;
+      slot.shape = asset.shape;
+      slot.entity = asset.entity;
+      slot.material = asset.material;
+      ++changes.meshes;
+    }
+    bool found = false;
+    for (auto &[geometry_id, actors] : objects.meshes) {
+      auto it = actors.find(asset.entity);
+      if (it == actors.end())
+        continue;
+      found = true;
+      const Instance &pose = it->second;
+      if (!slot.has_object || !slot.object || slot.pose != pose) {
+        changes.structural |= !slot.has_object || slot.pose.visibility != pose.visibility ||
+                              slot.pose.rays != pose.rays;
+        slot.object = sync_instance(scene, slot.node, pose, slot.object);
+        apply_rays(scene, slot.object, pose.rays, false);
+        slot.pose = pose;
+        slot.has_object = true;
+        ++changes.objects;
+      }
+      break;
+    }
+    if (!found && slot.has_object) {
+      remove_object(scene, slot.object);
+      slot.object = nullptr;
+      slot.has_object = false;
+      changes.structural = true;
+      ++changes.objects;
+    }
+  }
+  std::erase_if(sync.particle_hair, [&](const auto &item) {
+    if (item.second.active)
+      return false;
+    if (item.second.object)
+      remove_object(scene, item.second.object);
+    if (item.second.node)
+      remove_geometry(scene, item.second.node);
+    changes.structural = true;
+    ++changes.objects;
+    return true;
+  });
+
   auto actor = [&](Id id) {
     auto entry = objects.standalone.extract(id);
     require(!entry.empty(), "missing light or camera entity");
@@ -984,6 +1117,13 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::erase_if(sync.lights, [&](const auto &item) {
     if (lights.contains(item.first))
       return false;
+    if (auto graph = sync.light_graphs.find(item.first); graph != sync.light_graphs.end()) {
+      if (graph->second.material.shader) {
+        clear_shader(scene, graph->second.material.shader);
+        sync.spare.push_back(graph->second.material.shader);
+      }
+      sync.light_graphs.erase(graph);
+    }
     remove_light(scene, item.second.node);
     changes.structural = true;
     return true;
@@ -1001,13 +1141,29 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
                 (light.kind != 3 || (light.spot_angle > 0 && light.spot_angle <= 3.141593f)) &&
                 (light.kind != 4 || (light.size_x > 0 && light.size_y > 0)),
             "invalid light");
-    absent(l, 2);
+    const auto shader_hash = l.hash();
+    require(l.hash() == Hash{}, "unsupported light options");
     l.end();
+    auto &shader_slot = sync.light_graphs[id];
+    ccl::Shader *custom = nullptr;
+    if (shader_hash != Hash{})
+      custom = sync.graph(scene, store, shader_hash, shader_slot, assets, false, same_assets).shader;
+    else if (shader_slot.material.shader) {
+      clear_shader(scene, shader_slot.material.shader);
+      sync.spare.push_back(shader_slot.material.shader);
+      shader_slot = {};
+      changes.structural = true;
+    }
     auto &slot = sync.lights[id];
     if (slot.light != h || slot.pose != instance) {
       if (slot.node)
         remove_light(scene, slot.node);
-      slot = {instance, add_light(scene, light, instance, sync.emission), {}, h};
+      if (custom) {
+        ccl::Shader *installed = custom;
+        slot = {instance, add_light(scene, light, instance, installed), {}, h};
+      } else {
+        slot = {instance, add_light(scene, light, instance, sync.emission), {}, h};
+      }
       apply_rays(scene, slot.node, instance.rays, true);
       changes.structural = true;
     }
@@ -1041,6 +1197,62 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     sync.visibility = visibility;
     sync.world.hash = world_graph;
     changes.structural = true;
+  }
+  if (!actor_order.empty()) {
+    std::map<ccl::Object *, std::pair<uint32_t, uint32_t>> rank;
+    constexpr uint32_t kUnranked = 0x7ffffffeu;
+    for (const auto &[id, actor] : sync.objects) {
+      if (actor.node) {
+        auto it = actor_order.find(id);
+        rank.emplace(actor.node, std::pair{it != actor_order.end() ? it->second : kUnranked, 0u});
+      }
+    }
+    uint32_t hair_sub = 1;
+    for (const auto &[asset_id, slot] : sync.particle_hair) {
+      if (slot.object) {
+        auto it = actor_order.find(slot.entity);
+        rank.emplace(slot.object,
+                     std::pair{it != actor_order.end() ? it->second : kUnranked, hair_sub++});
+      }
+    }
+    for (const auto &[id, slot] : sync.lights) {
+      if (slot.node) {
+        auto it = actor_order.find(id);
+        rank.emplace(slot.node, std::pair{it != actor_order.end() ? it->second : kUnranked, 0u});
+      }
+    }
+    if (sync.background) {
+      rank.emplace(sync.background, std::pair{0xffffffffu, 0u});
+    }
+    auto key_of = [&](ccl::Object *obj) {
+      auto it = rank.find(obj);
+      return it != rank.end() ? it->second : std::pair{kUnranked, 0u};
+    };
+    bool sorted = true;
+    for (size_t i = 1; i < scene.objects.size(); ++i) {
+      if (key_of(scene.objects[i]) < key_of(scene.objects[i - 1])) {
+        sorted = false;
+        break;
+      }
+    }
+    if (!sorted) {
+      const size_t n = scene.objects.size();
+      std::vector<size_t> perm(n);
+      for (size_t i = 0; i < n; ++i)
+        perm[i] = i;
+      std::stable_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+        return key_of(scene.objects[a]) < key_of(scene.objects[b]);
+      });
+      std::vector<ccl::unique_ptr<ccl::Object>> owned(n);
+      for (size_t i = 0; i < n; ++i)
+        owned[i] = scene.objects.steal(i);
+      for (size_t i = 0; i < n; ++i)
+        scene.objects.replace(i, std::move(owned[perm[i]]));
+      changes.structural = true;
+      ++changes.objects;
+      scene.object_manager->tag_update(&scene, ccl::ObjectManager::UPDATE_ALL);
+      scene.light_manager->tag_update(&scene, ccl::LightManager::UPDATE_ALL);
+    }
   }
   store.finish();
   for (const auto &[hash, asset] : sync.images) {

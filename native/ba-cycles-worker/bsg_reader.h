@@ -90,6 +90,7 @@ struct RaySettings {
   float spread = 3.14159265f;
   uint8_t receiver = 0, blocker = 0;
   uint64_t lights = UINT64_MAX, shadows = UINT64_MAX;
+  uint32_t light_flags = 0, max_bounces = 1024;
   bool operator==(const RaySettings &) const = default;
 };
 struct Instance {
@@ -98,6 +99,9 @@ struct Instance {
   Hash motion{};
   std::string name;
   std::array<float, 4> color{1, 1, 1, 1};
+  uint32_t random_id = 0;
+  bool has_random_id = false;
+  std::array<float, 3> dupli_generated{0, 0, 0};
   RaySettings rays{};
   bool operator==(const Instance &) const = default;
 };
@@ -135,7 +139,7 @@ struct Material {
   bool displaced = false;
 };
 struct TextureAsset {
-  std::string path;
+  std::string path, ies;
   std::vector<int> tiles;
   std::vector<uint8_t> sky, closure, curve;
   Hash volume_binding{};

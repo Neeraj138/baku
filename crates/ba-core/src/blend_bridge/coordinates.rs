@@ -9,7 +9,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
         "ShaderNodeAttribute" => {
             let storage = file.get(n.old)?.follow("storage")?;
             let name = storage.string("name");
-            if storage.int("type") != 0 || name.is_empty() || name.len() > 255 {
+            if storage.int("type") != 0 || name.is_empty() {
                 return None;
             }
             Some(
@@ -169,6 +169,15 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 .out("View Z Depth", "view_z_depth")
                 .out("View Distance", "view_distance"),
         ),
+        "ShaderNodeHairInfo" => Some(
+            Definition::new("hair_info")
+                .out("Is Strand", "is_strand")
+                .out("Intercept", "intercept")
+                .out("Length", "length")
+                .out("Thickness", "thickness")
+                .out("Tangent Normal", "tangent_normal")
+                .out("Random", "random"),
+        ),
         "ShaderNodeObjectInfo" => Some(
             Definition::new("object_info")
                 .out("Location", "location")
@@ -178,6 +187,58 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 .out("Material Index", "material_index")
                 .out("Random", "random"),
         ),
+        "ShaderNodeParticleInfo" => Some(
+            Definition::new("particle_info")
+                .out("Age", "age")
+                .out("Angular Velocity", "angular_velocity")
+                .out("Index", "index")
+                .out("Lifetime", "lifetime")
+                .out("Location", "location")
+                .out("Random", "random")
+                .out("Size", "size")
+                .out("Velocity", "velocity"),
+        ),
+        "ShaderNodeDisplacement" => {
+            let space = if n.custom1 == 1 { "object" } else { "world" };
+            Some(
+                Definition::new("displacement")
+                    .input("Height", "height")
+                    .input("Midlevel", "midlevel")
+                    .input("Scale", "scale")
+                    .input("Normal", "normal")
+                    .param("space", Value::Enum(space.into()))
+                    .out("Displacement", "displacement"),
+            )
+        }
+        "ShaderNodeVectorDisplacement" => {
+            let space = match n.custom1 {
+                0 => "tangent",
+                1 => "object",
+                2 => "world",
+                _ => return None,
+            };
+            Some(
+                Definition::new("vector_displacement")
+                    .input("Vector", "vector")
+                    .input("Midlevel", "midlevel")
+                    .input("Scale", "scale")
+                    .param("space", Value::Enum(space.into()))
+                    .out("Displacement", "displacement"),
+            )
+        }
+        "ShaderNodeNormal" => {
+            let direction = n
+                .output("Normal")
+                .map(|socket| socket.vector())
+                .unwrap_or([0., 0., 1.]);
+            Some(
+                Definition::new("normal")
+                    .param("direction", Value::F3(direction))
+                    .input("Normal", "normal")
+                    .out("Dot", "dot")
+                    .out("Normal", "normal"),
+            )
+        }
         _ => None,
     }
 }

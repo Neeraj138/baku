@@ -25,7 +25,7 @@ pub(super) fn curvature() -> Definition {
 
 pub(super) fn named_uv(file: &Blend<'_>, node: &BlenderNode) -> Option<Definition> {
     let name = file.get(node.old)?.follow("storage")?.string("uv_map");
-    if name.is_empty() || name.len() > 63 || node.custom1 != 0 {
+    if name.is_empty() || node.custom1 != 0 {
         return None;
     }
     Some(
@@ -37,12 +37,33 @@ pub(super) fn named_uv(file: &Blend<'_>, node: &BlenderNode) -> Option<Definitio
 
 fn pointiness(mesh: &Mesh, normals: &[[f32; 3]]) -> Option<Vec<[f32; 4]>> {
     let n = mesh.positions.len();
-    if n != normals.len() || mesh.edges.is_empty() {
+    if n != normals.len() {
+        return None;
+    }
+    let edge_pairs: Vec<[i32; 2]>;
+    let raw_edges: &[[i32; 2]] = if !mesh.edges.is_empty() {
+        &mesh.edges
+    } else {
+        let mut list = Vec::new();
+        for pair in mesh.face_offsets.windows(2) {
+            let start = usize::try_from(pair[0]).ok()?;
+            let end = usize::try_from(pair[1]).ok()?;
+            let face = mesh.corner_verts.get(start..end)?;
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                if a != b {
+                    list.push([a, b]);
+                }
+            }
+        }
+        edge_pairs = list;
+        &edge_pairs
+    };
+    if raw_edges.is_empty() {
         return None;
     }
     let mut ring = vec![Vec3::ZERO; n];
     let mut degree = vec![0u32; n];
-    let mut edges = Vec::with_capacity(mesh.edges.len());
+    let mut edges = Vec::with_capacity(raw_edges.len());
     let mut seen = HashSet::new();
     let mut weld = HashMap::new();
     let mut normal = vec![Vec3::ZERO; n];
@@ -53,7 +74,7 @@ fn pointiness(mesh: &Mesh, normals: &[[f32; 3]]) -> Option<Vec<[f32; 4]>> {
         normal[root] += Vec3::from(normals[i]);
         index.push(root);
     }
-    for &[u, v] in &mesh.edges {
+    for &[u, v] in raw_edges {
         let a = *index.get(u as usize)?;
         let b = *index.get(v as usize)?;
         if a == b || !seen.insert((a.min(b), a.max(b))) {
@@ -162,8 +183,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     if wanted.is_empty() {
         return;
     }
-    let mut budget = 1_000_000usize;
-    let mut count = 0;
+    let mut budget = usize::MAX;
     // Use the same convex-polygon loop order as the main mesh pipeline.
     super::super::eval::nonmesh::prepare(file, &mut objects);
     let mut evaluated = BTreeMap::new();
@@ -179,16 +199,8 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
         if super::super::legacy::restore(file, &mut mesh).is_err() {
             continue;
         }
-        let cost = mesh.positions.len() + mesh.corner_verts.len() + mesh.edges.len();
-        if cost > budget {
-            continue;
-        }
-        budget -= cost;
         for name in &wanted {
             let label = name.as_str();
-            if count >= 256 {
-                return;
-            }
             let mut mesh = mesh.clone();
             if let Some(name) = label.strip_prefix(UV) {
                 let Some(map) = mesh.uv_map(name) else {
@@ -210,8 +222,20 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 mesh.custom_normals = None;
             }
             let slots = vec![[1; 16]; o.material_slots.len().max(1)];
-            let lowered = if label != POINTINESS && o.modifiers.iter().any(|m| m.show_render) {
+            let mut cage = None;
+            let has_stack = o.modifiers.iter().any(|m| m.show_render);
+            let lowered = if label != POINTINESS && has_stack {
                 super::super::eval::lower(file, &mut mesh, &o, &slots, None, &mut budget)
+            } else if label == POINTINESS && has_stack {
+                super::super::eval::lower_with_cage(
+                    file,
+                    &mut mesh,
+                    &o,
+                    &slots,
+                    None,
+                    &mut budget,
+                    Some(&mut cage),
+                )
             } else {
                 super::super::geometry::lower(&mesh, slots)
             };
@@ -224,13 +248,12 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             let corners = label != POINTINESS;
             let values = if corners {
                 lowered.uv.iter().map(|&[u, v]| [u, v, 0., 1.]).collect()
-            } else if let Some(v) = pointiness(&mesh, &lowered.normals) {
+            } else if let Some(v) = pointiness(cage.as_ref().unwrap_or(&mesh), &lowered.normals) {
                 v
             } else {
                 continue;
             };
             if values.is_empty()
-                || values.len() > budget
                 || !values
                     .iter()
                     .flatten()
@@ -238,7 +261,6 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             {
                 continue;
             }
-            budget -= values.len();
             let p: Vec<_> = lowered
                 .positions
                 .iter()
@@ -279,7 +301,6 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 .0
                 .entry(h[..16].try_into().unwrap())
                 .or_insert(data);
-            count += 1;
         }
     }
 }

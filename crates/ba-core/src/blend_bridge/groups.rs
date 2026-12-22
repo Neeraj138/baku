@@ -15,13 +15,72 @@ pub(super) struct Flat {
     pub original: HashMap<u64, u64>,
 }
 
-const MAX_NODES: usize = 4096;
-const MAX_LINKS: usize = 16384;
+fn reachable_groups(file: &Blend<'_>, tree: &NodeTree, roots: &[u64]) -> Vec<u64> {
+    let _ = file;
+    let mut inputs: HashMap<u64, Vec<u64>> = HashMap::new();
+    for link in tree.links.iter().filter(|l| !l.muted) {
+        inputs.entry(link.to_node).or_default().push(link.from_node);
+    }
+    let mut reachable = HashSet::new();
+    let mut pending = roots.to_vec();
+    while let Some(id) = pending.pop() {
+        if reachable.insert(id)
+            && let Some(sources) = inputs.get(&id)
+        {
+            pending.extend(sources);
+        }
+    }
+    tree.nodes
+        .iter()
+        .filter(|n| {
+            n.idname == "ShaderNodeGroup"
+                && n.flag & (1 << 9) == 0
+                && n.id != 0
+                && reachable.contains(&n.old)
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
+fn has_group_cycle(file: &Blend<'_>, tree: &NodeTree, root: u64) -> bool {
+    let mut state = HashMap::<u64, u8>::new();
+    let mut stack: Vec<(u64, bool)> = reachable_groups(file, tree, &[root])
+        .into_iter()
+        .map(|id| (id, false))
+        .collect();
+    while let Some((id, done)) = stack.pop() {
+        if done {
+            state.insert(id, 2);
+            continue;
+        }
+        match state.get(&id) {
+            Some(1) => return true,
+            Some(2) => continue,
+            _ => {}
+        }
+        state.insert(id, 1);
+        stack.push((id, true));
+        if let Some(group) = file.get(id).filter(|v| v.ty() == "bNodeTree") {
+            let inner = NodeTree::from_value(group);
+            let Some(output) = inner
+                .nodes
+                .iter()
+                .filter(|n| n.idname == "NodeGroupOutput")
+                .max_by_key(|n| n.flag & 0x40)
+            else {
+                continue;
+            };
+            for group_id in reachable_groups(file, &inner, &[output.old]) {
+                stack.push((group_id, false));
+            }
+        }
+    }
+    false
+}
 
 pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree, root: u64) -> Option<Flat> {
-    if tree.nodes.len() > MAX_NODES
-        || tree.links.len() > MAX_LINKS
-        || !tree.nodes.iter().any(|n| n.idname == "ShaderNodeGroup")
+    if !tree.nodes.iter().any(|n| n.idname == "ShaderNodeGroup")
+        || has_group_cycle(file, tree, root)
     {
         return None;
     }
@@ -30,8 +89,7 @@ pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree, root: u64) -> Option<Fl
         original: HashMap::new(),
     };
     let mut next = tree.nodes.iter().map(|n| n.old).max()?;
-    // Recursive and mutually recursive references exhaust this bound.
-    for _ in 0..64 {
+    loop {
         // A disconnected group may have no datablock or no output at all.
         // Never let such an instance invalidate an unrelated active path.
         let mut inputs = HashMap::<u64, Vec<u64>>::new();
@@ -54,7 +112,6 @@ pub(super) fn flatten(file: &Blend<'_>, tree: &NodeTree, root: u64) -> Option<Fl
         };
         inline(file, &mut flat, index, &mut next)?;
     }
-    None
 }
 
 enum Source {
@@ -71,11 +128,6 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
     let group = tree.nodes.remove(index);
     let inner = NodeTree::from_value(file.get(group.id).filter(|v| v.ty() == "bNodeTree")?);
     let inner = legacy_nodes::upgrade(file, &inner).unwrap_or(inner);
-    if tree.nodes.len() + inner.nodes.len() > MAX_NODES
-        || tree.links.len() + inner.links.len() > MAX_LINKS
-    {
-        return None;
-    }
     let output = inner
         .nodes
         .iter()
@@ -105,6 +157,9 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
             true
         }
     });
+    let valid = |l: &Link| {
+        !l.muted && l.from_node != 0 && l.to_node != 0 && l.from_socket != 0 && l.to_socket != 0
+    };
     let source = |l: &Link| -> Option<Source> {
         if let Some(&id) = remap.get(&l.from_node) {
             return Some(Source::Link(id, l.from_socket));
@@ -129,7 +184,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
         }
         Source::Default(value) => defaults.push((link, *value)),
     };
-    for link in inner.links.iter().filter(|l| !l.muted) {
+    for link in inner.links.iter().filter(|l| valid(l)) {
         if let Some(&dst) = remap.get(&link.to_node) {
             let mut new = link.clone();
             new.to_node = dst;
@@ -142,7 +197,7 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
         let src = match inner
             .links
             .iter()
-            .find(|l| !l.muted && l.to_node == output.old && l.to_socket == socket.old)
+            .find(|l| valid(l) && l.to_node == output.old && l.to_socket == socket.old)
         {
             Some(l) => source(l)?,
             None => Source::Default(Box::new(socket.clone())),
@@ -163,9 +218,6 @@ fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Op
     template.flag = 0;
     template.id = 0;
     for (mut link, mut socket) in defaults {
-        if tree.nodes.len() >= MAX_NODES || tree.links.len() >= MAX_LINKS {
-            return None;
-        }
         let kind = match socket.default {
             SocketValue::Float(_) | SocketValue::Int(_) | SocketValue::Bool(_) => "ShaderNodeValue",
             SocketValue::Color(_) | SocketValue::Vector(_) => "ShaderNodeRGB",

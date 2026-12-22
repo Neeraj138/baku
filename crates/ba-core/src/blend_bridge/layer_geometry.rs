@@ -3,7 +3,7 @@
 //! restrictions hide objects only for rendering; authored flags and the
 //! stored SDNA stay untouched.
 use ba_blend::{Blend, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const COLLECTION_HIDE_VIEWPORT: i64 = 1;
 const LAYER_COLLECTION_HIDE: i64 = 1 << 7;
@@ -19,55 +19,71 @@ struct Membership {
 }
 
 impl Membership {
-    fn visit(
-        &mut self,
-        layer: Value<'_>,
-        inherited: i64,
-        depth: usize,
-        budget: &mut usize,
-    ) -> Option<()> {
-        *budget = budget.checked_sub(1)?;
-        if depth >= 128 || layer.ty() != "LayerCollection" {
-            return None;
+    fn visit(&mut self, roots: Vec<Value<'_>>) -> Option<()> {
+        enum Task<'a> {
+            Enter(Value<'a>, i64),
+            Exit(u64),
         }
-        let collection = layer.follow("collection")?;
-        if collection.ty() != "Collection" {
-            return None;
+        let mut pending: Vec<Task<'_>> = Vec::new();
+        for root in roots.into_iter().rev() {
+            pending.push(Task::Enter(root, 0));
         }
-        let mut flags = inherited | layer.int("flag");
-        let restricted = match layer.file().evaluation() {
-            ba_blend::scene::InstanceMode::Render => {
-                collection.int("flag") & COLLECTION_HIDE_RENDER != 0
-            }
-            ba_blend::scene::InstanceMode::Viewport => {
-                collection.int("flag") & COLLECTION_HIDE_VIEWPORT != 0
-                    || flags & LAYER_COLLECTION_HIDE != 0
-            }
-        };
-        if restricted {
-            flags |= LAYER_COLLECTION_EXCLUDE;
-        }
-        for member in collection.list("gobject") {
-            *budget = budget.checked_sub(1)?;
-            let id = member.ptr("ob");
-            if flags & LAYER_COLLECTION_EXCLUDE != 0 {
-                self.hidden.insert(id);
-            } else {
-                self.visible.insert(id);
-                if flags & (1 << 5) != 0 {
-                    self.holdout.insert(id);
+        let mut active = HashSet::new();
+        while let Some(task) = pending.pop() {
+            let (layer, inherited) = match task {
+                Task::Exit(old) => {
+                    active.remove(&old);
+                    continue;
                 }
-                if flags & (1 << 6) != 0 {
-                    self.indirect.insert(id);
+                Task::Enter(layer, inherited) => (layer, inherited),
+            };
+            if layer.ty() != "LayerCollection" {
+                return None;
+            }
+            if !active.insert(layer.old()) {
+                continue;
+            }
+            let collection = layer.follow("collection")?;
+            if collection.ty() != "Collection" {
+                return None;
+            }
+            let mut flags = inherited | layer.int("flag");
+            let restricted = match layer.file().evaluation() {
+                ba_blend::scene::InstanceMode::Render => {
+                    collection.int("flag") & COLLECTION_HIDE_RENDER != 0
+                }
+                ba_blend::scene::InstanceMode::Viewport => {
+                    collection.int("flag") & COLLECTION_HIDE_VIEWPORT != 0
+                        || flags & LAYER_COLLECTION_HIDE != 0
+                }
+            };
+            if restricted {
+                flags |= LAYER_COLLECTION_EXCLUDE;
+            }
+            for member in collection.list("gobject") {
+                let id = member.ptr("ob");
+                if flags & LAYER_COLLECTION_EXCLUDE != 0 {
+                    self.hidden.insert(id);
+                } else {
+                    self.visible.insert(id);
+                    if flags & (1 << 5) != 0 {
+                        self.holdout.insert(id);
+                    }
+                    if flags & (1 << 6) != 0 {
+                        self.indirect.insert(id);
+                    }
                 }
             }
-        }
-        for child in layer.list("layer_collections") {
-            self.visit(child, flags, depth + 1, budget)?;
+            let children: Vec<_> = layer.list("layer_collections").collect();
+            pending.push(Task::Exit(layer.old()));
+            for child in children.into_iter().rev() {
+                pending.push(Task::Enter(child, flags));
+            }
         }
         Some(())
     }
 }
+
 pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
     let glob = file.ids("GLOB").next();
     let Some(scene) = glob
@@ -82,6 +98,10 @@ pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
         .list("view_layers")
         .find(|layer| active != 0 && layer.old() == active)
         .or_else(|| scene.list("view_layers").next());
+    if scene.field("view_layers").is_none() {
+        legacy_layers(file, &scene, objects);
+        return;
+    }
     let Some(view_layer) = view_layer else {
         return;
     };
@@ -90,11 +110,8 @@ pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
         return;
     }
     let mut members = Membership::default();
-    let mut budget = file.blocks().len().saturating_mul(4).max(1024);
-    for root in roots {
-        if members.visit(root, 0, 0, &mut budget).is_none() {
-            return;
-        }
+    if members.visit(roots).is_none() {
+        return;
     }
     for object in objects {
         // A collection instance can use objects outside the active scene.
@@ -114,6 +131,66 @@ pub(super) fn apply(file: &Blend<'_>, objects: &mut [ba_blend::scene::Object]) {
             object.visibility.hide_camera = true;
         }
         if members.holdout.contains(&id) {
+            object.visibility.holdout = true;
+        }
+    }
+}
+
+/// Pre-2.80 files store visibility as twenty scene layers on each legacy
+/// `Base` and a render-layer bitmask. `do_version_layers_to_collections`
+/// creates one collection per used layer (hidden when the scene layer mask
+/// clears it), then marks render layers excluded, holdout or indirect-only.
+fn legacy_layers(file: &Blend<'_>, scene: &Value<'_>, objects: &mut [ba_blend::scene::Object]) {
+    if scene.field("base").is_none() || scene.field("lay").is_none() {
+        return;
+    }
+    let mut bases: HashMap<u64, Vec<i64>> = HashMap::new();
+    for base in scene.list("base") {
+        let object = base.ptr("object");
+        if object != 0 {
+            bases.entry(object).or_default().push(base.int("lay"));
+        }
+    }
+    let scene_lay = scene.int("lay");
+    let layers: Vec<_> = scene.list("r.layers").collect();
+    let active = usize::try_from(scene.int("r.actlay"))
+        .ok()
+        .and_then(|index| layers.get(index))
+        .or_else(|| layers.first());
+    let (layer_lay, layer_exclude, layer_mask) = active.map_or(((1i64 << 20) - 1, 0, 0), |layer| {
+        (
+            layer.int("lay"),
+            layer.int("lay_exclude"),
+            layer.int("lay_zmask"),
+        )
+    });
+    for object in objects {
+        let mut visible = false;
+        let mut direct = false;
+        let mut holdout = false;
+        for &base_lay in bases.get(&object.old).map(Vec::as_slice).unwrap_or(&[]) {
+            let mut bits = base_lay & scene_lay & !layer_exclude & ((1i64 << 20) - 1);
+            while bits != 0 {
+                let bit = bits.isolate_lowest_one();
+                bits &= bits - 1;
+                visible = true;
+                direct |= layer_lay & bit != 0;
+                holdout |= layer_mask & bit != 0;
+            }
+        }
+        let excluded = !visible;
+        if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {
+            object.visibility.hide_render = excluded || object.hide_viewport;
+            object.visible = !object.visibility.hide_render;
+            continue;
+        }
+        if excluded {
+            object.visibility.hide_render = true;
+            object.visible = false;
+        } else if !direct {
+            object.visibility.hide_camera = true;
+        }
+        if holdout {
             object.visibility.holdout = true;
         }
     }

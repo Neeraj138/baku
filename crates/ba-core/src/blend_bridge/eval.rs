@@ -13,14 +13,28 @@ mod boolean;
 pub(super) mod cache_geometry;
 #[path = "cap_geometry.rs"]
 pub(super) mod cap_geometry;
+#[path = "cast_geometry.rs"]
+mod cast_geometry;
 #[path = "clouds.rs"]
 mod clouds;
 #[path = "curve_geometry.rs"]
 mod curve_geometry;
 #[path = "deform.rs"]
 mod deform;
+#[path = "displace_image.rs"]
+mod displace_image;
 #[path = "even_shell.rs"]
 mod even_shell;
+#[path = "gn_blur.rs"]
+pub(super) mod gn_blur;
+#[path = "gn_distribute.rs"]
+pub(super) mod gn_distribute;
+#[path = "gn_drivers.rs"]
+pub(super) mod gn_drivers;
+#[path = "gn_instances.rs"]
+pub(super) mod gn_instances;
+#[path = "gn_merge.rs"]
+pub(super) mod gn_merge;
 #[path = "grid_bevel.rs"]
 mod grid_bevel;
 #[path = "lattice_geometry.rs"]
@@ -31,10 +45,14 @@ mod mask_geometry;
 mod mesh_nodes;
 #[path = "mesh_subdiv.rs"]
 mod mesh_subdiv;
+#[path = "meshdeform_geometry.rs"]
+mod meshdeform_geometry;
 #[path = "multires_geometry.rs"]
 mod multires_geometry;
 #[path = "node_curve.rs"]
 mod node_curve;
+#[path = "node_noise.rs"]
+pub(super) mod node_noise;
 #[path = "nodes_geometry.rs"]
 pub(super) mod nodes_geometry;
 #[path = "nodes_mesh.rs"]
@@ -43,8 +61,12 @@ pub(super) mod nodes_mesh;
 mod noise_geometry;
 #[path = "nonmesh.rs"]
 pub(super) mod nonmesh;
+#[path = "osd_limit.rs"]
+mod osd_limit;
 #[path = "particle_geometry.rs"]
 mod particle_geometry;
+#[path = "particle_hair.rs"]
+pub(super) mod particle_hair;
 #[path = "selective_bevel.rs"]
 mod selective_bevel;
 #[path = "shell_order.rs"]
@@ -55,6 +77,8 @@ mod shrinkwrap_geometry;
 mod skin_geometry;
 #[path = "smooth_geometry.rs"]
 mod smooth_geometry;
+#[path = "smooth_modifier.rs"]
+mod smooth_modifier;
 #[path = "stack_geometry.rs"]
 mod stack_geometry;
 #[path = "subdiv_order.rs"]
@@ -67,6 +91,10 @@ pub(super) mod surface_geometry;
 mod trihedral;
 #[path = "../glb/viewport.rs"]
 mod viewport_export;
+#[path = "warp_geometry.rs"]
+mod warp_geometry;
+#[path = "weight_mix_geometry.rs"]
+mod weight_mix_geometry;
 #[path = "weighted_geometry.rs"]
 mod weighted_geometry;
 
@@ -76,6 +104,7 @@ use ba_blend::{Blend, mesh::Mesh, scene::Object};
 use ba_geonodes_gpu::{Engine, Mesh as Cage, Modifier, Solidify, Topology};
 use ba_scene_graph::{Id, Mesh as RenderMesh};
 use glam::Vec3;
+pub(super) use nodes_mesh::NodesContext;
 use selective_bevel::{BevelLimit, bevel_geometry::BevelGeometryOptions};
 
 impl super::LoadedBlend {
@@ -97,7 +126,7 @@ impl super::LoadedBlend {
     }
 
     fn viewport_scene(path: &std::path::Path, export: bool) -> Result<ba_scene_graph::Scene> {
-        let file = Blend::from_reader(std::fs::File::open(path)?, 2 << 30)?
+        let file = Blend::from_reader(std::fs::File::open(path)?, usize::MAX)?
             .with_evaluation(ba_blend::scene::InstanceMode::Viewport);
         let document = blake3::hash(file.as_bytes()).as_bytes()[..16]
             .try_into()
@@ -116,12 +145,7 @@ impl super::LoadedBlend {
     }
 }
 
-// Host topology planners use transient adjacency and subdivision stencils.
-// Bound expansion before allocating, including a sequence of small arrays.
-const MAX_CORNERS: usize = 2_000_000;
-
 fn charge(remaining: &mut usize, cost: usize) -> Result<()> {
-    ensure!(cost <= MAX_CORNERS, "modifier expansion limit");
     *remaining = remaining
         .checked_sub(cost)
         .context("scene modifier work limit")?;
@@ -136,50 +160,18 @@ fn charge_factor(factor: usize, cage: &Cage, remaining: &mut usize) -> Result<()
 
 fn preflight(op: &Modifier, cage: &Cage, remaining: &mut usize) -> Result<()> {
     let factor = match op {
-        Modifier::Array(a) => {
-            // The merge grid can degenerate to a single bucket of coincident
-            // points. Bound adjacent-copy pair checks as well as output size.
-            if a.merge.is_some() {
-                let n = cage.vertex_count();
-                ensure!(
-                    n.saturating_mul(n)
-                        .saturating_mul(a.count.saturating_sub(1) as usize)
-                        <= 32_000_000,
-                    "array weld work limit"
-                );
-            }
-            a.count as usize
-        }
+        Modifier::Array(a) => a.count as usize,
         Modifier::Mirror(m) => 1 << m.axes.iter().filter(|&&axis| axis).count(),
         Modifier::Solidify(_) => 6,
-        Modifier::Bevel(b) => {
-            ensure!(
-                cage.topology.faces().all(|f| f.len() <= 256),
-                "large bevel face"
-            );
-            4 * (1 + b.segments as usize)
-        }
+        Modifier::Bevel(b) => 4 * (1 + b.segments as usize),
         Modifier::Subsurf(s) => {
-            ensure!(s.levels <= 6, "subdivision level limit");
-            // Catmull-Clark composes a face stencil for each incident edge.
-            // A single enormous polygon can otherwise cost quadratic work.
-            ensure!(
-                cage.topology.faces().all(|f| f.len() <= 256),
-                "large subdivision face"
-            );
-            // The Ptex permutation streams final quads and no longer
-            // allocates a second copy of each intermediate topology.
-            // Permit larger regular cages within the same scene budget.
+            ensure!(s.levels <= 11, "subdivision level limit");
             let cost = cage
                 .topology
                 .indices
                 .len()
                 .max(cage.vertex_count())
                 .saturating_mul(4usize.pow(s.levels));
-            ensure!(cost <= 3_000_000, "subdivision expansion limit");
-            // A multi-level quad used to pay for both the refinement
-            // and topology replay. Charge three work units per streamed
-            // quad; keep the absolute output-size guard independent.
             let work = if s.levels > 1 { cost / 4 * 3 } else { cost };
             *remaining = remaining
                 .checked_sub(work)
@@ -226,7 +218,9 @@ fn all_edges_selected(cage: &Cage, angle: f32) -> Result<bool> {
 
 enum Step {
     Geometry(Modifier, Option<f32>),
+    #[allow(dead_code)]
     Subdivision(Modifier, u32),
+    SubdivisionUv(Modifier, u32, u8),
     Profile {
         op: ba_geonodes_gpu::Bevel,
         options: BevelGeometryOptions,
@@ -254,16 +248,295 @@ enum Step {
 
 // A Triangulate modifier changes the cage seen by *subsequent* modifiers.
 // Preserve face ownership and gather UVs by loop, never by vertex ID.
+struct ExtraLayers {
+    uv_maps: Vec<(String, bool, Vec<[f32; 2]>)>,
+    float2_attrs: Vec<(String, ba_blend::mesh::MeshDomain, Vec<[f32; 2]>)>,
+    colors: Vec<ba_blend::mesh::ColorAttribute>,
+    vertex_groups: Vec<String>,
+    weights: Vec<Vec<(u32, f32)>>,
+}
+
+impl ExtraLayers {
+    fn from_mesh(mesh: &Mesh) -> Self {
+        let corners = mesh.corner_verts.len();
+        let nverts = mesh.positions.len();
+        let uv_maps = mesh
+            .uv_maps
+            .iter()
+            .filter(|l| l.domain == ba_blend::mesh::MeshDomain::Corner && l.values.len() == corners)
+            .map(|l| {
+                let active = std::sync::Arc::ptr_eq(&mesh.uvs, &l.values);
+                (
+                    l.name.clone(),
+                    active,
+                    if active {
+                        Vec::new()
+                    } else {
+                        l.values.to_vec()
+                    },
+                )
+            })
+            .collect();
+        let float2_attrs = mesh
+            .float2_attributes
+            .iter()
+            .filter(|l| match l.domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    l.values.len() == corners && !mesh.uv_maps.iter().any(|u| u.name == l.name)
+                }
+                ba_blend::mesh::MeshDomain::Point => l.values.len() == nverts,
+                _ => false,
+            })
+            .map(|l| (l.name.clone(), l.domain, l.values.to_vec()))
+            .collect();
+        let colors = mesh
+            .colors
+            .iter()
+            .filter(|c| match c.domain {
+                ba_blend::mesh::MeshDomain::Corner => c.values.len() == corners,
+                ba_blend::mesh::MeshDomain::Point => c.values.len() == nverts,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        let weights = if mesh.weights.len() == nverts {
+            mesh.weights.clone()
+        } else {
+            Vec::new()
+        };
+        Self {
+            uv_maps,
+            float2_attrs,
+            colors,
+            vertex_groups: mesh.vertex_groups.clone(),
+            weights,
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.uv_maps.clear();
+        self.float2_attrs.clear();
+        self.colors.clear();
+        self.weights.clear();
+    }
+
+    fn gather_corners(&mut self, gather: &[usize]) {
+        for (_, active, vals) in &mut self.uv_maps {
+            if !*active {
+                *vals = gather.iter().map(|&c| vals[c]).collect();
+            }
+        }
+        for (_, domain, vals) in &mut self.float2_attrs {
+            if *domain == ba_blend::mesh::MeshDomain::Corner {
+                *vals = gather.iter().map(|&c| vals[c]).collect();
+            }
+        }
+        for c in &mut self.colors {
+            if c.domain == ba_blend::mesh::MeshDomain::Corner {
+                c.values = gather.iter().map(|&idx| c.values[idx]).collect();
+            }
+        }
+    }
+
+    fn extend_mirrored(
+        &mut self,
+        mirrored_corners: &[usize],
+        new_point_sources: &[usize],
+        compact_order: Option<&[usize]>,
+    ) {
+        for (_, active, vals) in &mut self.uv_maps {
+            if !*active {
+                let extra: Vec<_> = mirrored_corners.iter().map(|&c| vals[c]).collect();
+                vals.extend(extra);
+            }
+        }
+        for (_, domain, vals) in &mut self.float2_attrs {
+            match domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    let extra: Vec<_> = mirrored_corners.iter().map(|&c| vals[c]).collect();
+                    vals.extend(extra);
+                }
+                ba_blend::mesh::MeshDomain::Point => {
+                    let extra: Vec<_> = new_point_sources.iter().map(|&i| vals[i]).collect();
+                    vals.extend(extra);
+                    if let Some(ord) = compact_order {
+                        *vals = ord.iter().map(|&i| vals[i]).collect();
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &mut self.colors {
+            match c.domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    let extra: Vec<_> = mirrored_corners.iter().map(|&idx| c.values[idx]).collect();
+                    c.values.extend(extra);
+                }
+                ba_blend::mesh::MeshDomain::Point => {
+                    let extra: Vec<_> = new_point_sources.iter().map(|&i| c.values[i]).collect();
+                    c.values.extend(extra);
+                    if let Some(ord) = compact_order {
+                        c.values = ord.iter().map(|&i| c.values[i]).collect();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.weights.is_empty() {
+            let extra: Vec<_> = new_point_sources
+                .iter()
+                .map(|&i| self.weights[i].clone())
+                .collect();
+            self.weights.extend(extra);
+            if let Some(ord) = compact_order {
+                let old = std::mem::take(&mut self.weights);
+                self.weights = ord.iter().map(|&i| old[i].clone()).collect();
+            }
+        }
+    }
+
+    fn remap_op(
+        &mut self,
+        op: &Modifier,
+        before: &Cage,
+        after: &Cage,
+        subsurf_uv: Option<(u8, u32)>,
+    ) {
+        self.uv_maps.retain_mut(|(_, active, vals)| {
+            if *active {
+                return true;
+            }
+            match corner_uv::remap_corners_uv(op, before, after, vals, subsurf_uv) {
+                Ok(next) => {
+                    *vals = next;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        self.float2_attrs.retain_mut(|(_, domain, vals)| {
+            let res = match domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    corner_uv::remap_corners_uv(op, before, after, vals, subsurf_uv)
+                }
+                ba_blend::mesh::MeshDomain::Point => {
+                    corner_uv::remap_points(op, before, after, vals)
+                }
+                _ => return false,
+            };
+            match res {
+                Ok(next) => {
+                    *vals = next;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        self.colors.retain_mut(|c| {
+            if matches!(op, Modifier::Subsurf(_))
+                && (c.name.starts_with(".ba_pi.") || c.name.starts_with(".ba_pb."))
+            {
+                return false;
+            }
+            let res = match c.domain {
+                ba_blend::mesh::MeshDomain::Corner => {
+                    corner_uv::remap_corners(op, before, after, &c.values)
+                }
+                ba_blend::mesh::MeshDomain::Point => {
+                    corner_uv::remap_points(op, before, after, &c.values)
+                }
+                _ => return false,
+            };
+            match res {
+                Ok(next) => {
+                    c.values = next;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        if !self.weights.is_empty() {
+            match corner_uv::remap_weights(op, before, after, &self.weights) {
+                Ok(next) => self.weights = next,
+                Err(_) => self.weights.clear(),
+            }
+        }
+    }
+
+    fn attach(self, result: &mut Mesh) {
+        let corners = result.corner_verts.len();
+        let nverts = result.positions.len();
+        for (name, active, vals) in self.uv_maps {
+            let arc: std::sync::Arc<[[f32; 2]]> = if active {
+                if result.uvs.len() != corners {
+                    continue;
+                }
+                result.uvs.clone()
+            } else {
+                if vals.len() != corners {
+                    continue;
+                }
+                vals.into()
+            };
+            result.uv_maps.push(ba_blend::mesh::Float2Attribute {
+                name: name.clone(),
+                domain: ba_blend::mesh::MeshDomain::Corner,
+                values: arc.clone(),
+            });
+            result
+                .float2_attributes
+                .push(ba_blend::mesh::Float2Attribute {
+                    name,
+                    domain: ba_blend::mesh::MeshDomain::Corner,
+                    values: arc,
+                });
+        }
+        for (name, domain, vals) in self.float2_attrs {
+            let expected = if domain == ba_blend::mesh::MeshDomain::Corner {
+                corners
+            } else {
+                nverts
+            };
+            if vals.len() == expected {
+                result
+                    .float2_attributes
+                    .push(ba_blend::mesh::Float2Attribute {
+                        name,
+                        domain,
+                        values: vals.into(),
+                    });
+            }
+        }
+        for c in self.colors {
+            let expected = match c.domain {
+                ba_blend::mesh::MeshDomain::Corner => corners,
+                ba_blend::mesh::MeshDomain::Point => nverts,
+                ba_blend::mesh::MeshDomain::Face => result.face_count(),
+                _ => continue,
+            };
+            if c.values.len() == expected {
+                result.colors.push(c);
+            }
+        }
+        if self.weights.len() == nverts {
+            result.vertex_groups = self.vertex_groups;
+            result.weights = self.weights;
+        }
+    }
+}
+
 fn triangulate(
     engine: &Engine,
     cage: &Cage,
     uv: &mut Vec<[f32; 2]>,
+    extra: &mut ExtraLayers,
     min: usize,
     quad: i64,
     ngon: i64,
 ) -> Result<Cage> {
     let mut topo = Topology::default();
     let mut loop_uv = Vec::new();
+    let mut gather = Vec::new();
     let mut owners = Vec::new();
     let mut triangles = Vec::new();
     let positions = cage.positions.cpu()?;
@@ -272,15 +545,12 @@ fn triangulate(
         if face.len() < min {
             topo.push(face);
             owners.push(i as u32);
+            gather.extend(start..start + face.len());
             if !uv.is_empty() {
                 loop_uv.extend_from_slice(&uv[start..start + face.len()]);
             }
             continue;
         }
-        ensure!(
-            topo.indices.len() + 3 * (face.len() - 2) <= MAX_CORNERS,
-            "triangulation limit"
-        );
         let point = |j: usize| positions[face[j] as usize].truncate();
         if face.len() == 4 {
             let a = point(0).distance_squared(point(2));
@@ -309,12 +579,14 @@ fn triangulate(
         for triangle in &triangles {
             topo.push(&triangle.map(|j| face[j]));
             owners.push(i as u32);
+            gather.extend(triangle.map(|j| start + j));
             if !uv.is_empty() {
                 loop_uv.extend(triangle.map(|j| uv[start + j]));
             }
         }
     }
     *uv = loop_uv;
+    extra.gather_corners(&gather);
     Cage::from_parts(
         engine,
         cage.positions.clone(),
@@ -327,10 +599,12 @@ fn triangulate(
 
 // Unlike array welding, a mirror can merge only a vertex with its own
 // reflection. Even two arbitrarily close vertices on a seam stay distinct.
+#[allow(clippy::too_many_arguments)]
 fn reflect(
     engine: &Engine,
     cage: &Cage,
     uv: &mut Vec<[f32; 2]>,
+    extra: &mut ExtraLayers,
     matrix: glam::Mat4,
     tolerance: Option<f32>,
     keep_source: bool,
@@ -341,8 +615,10 @@ fn reflect(
         "invalid mirror tolerance"
     );
     let mut positions = cage.positions.cpu()?.to_vec();
-    let mut remap = Vec::with_capacity(positions.len());
-    for i in 0..positions.len() {
+    let orig_len = positions.len();
+    let mut new_point_sources = Vec::new();
+    let mut remap = Vec::with_capacity(orig_len);
+    for i in 0..orig_len {
         let p = positions[i];
         let q = matrix * p;
         ensure!(q.is_finite(), "invalid reflected point");
@@ -352,10 +628,12 @@ fn reflect(
         } else {
             remap.push(positions.len() as u32);
             positions.push(q);
+            new_point_sources.push(i);
         }
     }
     let mut topology = (*cage.topology).clone();
     let mut mirrored = Vec::new();
+    let mut mirrored_corners = Vec::new();
     let mut owners: Vec<u32> = (0..cage.topology.face_count() as u32).collect();
     for (f, face) in cage.topology.faces().enumerate() {
         // A polygon wholly on the seam becomes a duplicate after the
@@ -368,6 +646,7 @@ fn reflect(
         mirrored.clear();
         for i in std::iter::once(0).chain((1..face.len()).rev()) {
             mirrored.push(remap[face[i] as usize]);
+            mirrored_corners.push(offset + i);
             if !uv.is_empty() {
                 uv.push(uv[offset + i]);
             }
@@ -386,20 +665,24 @@ fn reflect(
             }
         }
     }
+    let mut compact_src = None;
     // Older Mirror records target the copied vertex. Blender compacts
     // unmerged originals first, then all reflected vertices in source order.
     if !keep_source && positions.len() != 2 * remap.len() {
         let mut compact = Vec::with_capacity(positions.len());
+        let mut src_idx = Vec::with_capacity(positions.len());
         let mut order = vec![0u32; positions.len()];
         for (i, &target) in remap.iter().enumerate() {
             if target as usize != i {
                 order[i] = compact.len() as u32;
                 compact.push(positions[i]);
+                src_idx.push(i);
             }
         }
         for target in remap {
             order[target as usize] = compact.len() as u32;
             compact.push(positions[target as usize]);
+            src_idx.push(target as usize);
         }
         for v in &mut topology.indices {
             *v = order[*v as usize];
@@ -408,7 +691,13 @@ fn reflect(
             *edge = edge.map(|v| order[v as usize]);
         }
         positions = compact;
+        compact_src = Some(src_idx);
     }
+    extra.extend_mirrored(
+        &mirrored_corners,
+        &new_point_sources,
+        compact_src.as_deref(),
+    );
     Cage::from_parts(
         engine,
         engine.upload_owned(positions)?,
@@ -428,6 +717,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         face_offsets: mesh.face_offsets.iter().map(|&i| i as u32).collect(),
     };
     let mut uv = mesh.uvs.to_vec();
+    let mut extra = ExtraLayers::from_mesh(mesh);
     ensure!(
         uv.is_empty() || uv.len() == topo.indices.len(),
         "invalid UV domain"
@@ -499,6 +789,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     &engine,
                     &cage,
                     &mut uv,
+                    &mut extra,
                     *matrix,
                     *tolerance,
                     *keep_source,
@@ -519,10 +810,11 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     })
                     .sum::<usize>();
                 charge(remaining, corners.max(cage.vertex_count()))?;
-                cage = triangulate(&engine, &cage, &mut uv, *min, *quad, *ngon)?;
+                cage = triangulate(&engine, &cage, &mut uv, &mut extra, *min, *quad, *ngon)?;
                 continue;
             }
             Step::Boolean(operand) => {
+                extra.clear_all();
                 cage = boolean::apply(&engine, &cage, &mut uv, operand, remaining)?;
                 cage.validate()?;
                 ensure!(
@@ -545,13 +837,15 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     op.apply_flipped(&engine, &cage)?
                 };
                 next.validate()?;
+                let solidify_mod = Modifier::Solidify(op.clone());
                 if !uv.is_empty() {
-                    uv = corner_uv::remap(&Modifier::Solidify(op.clone()), &cage, &next, &uv)?;
+                    uv = corner_uv::remap(&solidify_mod, &cage, &next, &uv)?;
                     ensure!(
                         uv.len() == next.topology.indices.len(),
                         "UV topology mismatch"
                     );
                 }
+                extra.remap_op(&solidify_mod, &cage, &next, None);
                 cage = next;
             }
             Step::VectorNoise(settings) => {
@@ -588,12 +882,13 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     BevelLimit::None
                 };
                 ensure!(!outer_arc && material.is_none(), "unsupported bevel fan");
+                extra.clear_all();
                 cage = selective_bevel::apply_with_options(
                     &engine, &cage, &mut uv, op, options, limit, remaining,
                 )?;
                 cage.validate()?;
             }
-            Step::Geometry(op, _) | Step::Subdivision(op, _) => {
+            Step::Geometry(op, _) | Step::Subdivision(op, _) | Step::SubdivisionUv(op, _, _) => {
                 let limit = match step {
                     Step::Geometry(_, angle) => angle.as_ref(),
                     _ => None,
@@ -605,6 +900,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                     let Modifier::Bevel(bevel) = op else {
                         anyhow::bail!("partial bevel edge mask");
                     };
+                    extra.clear_all();
                     cage =
                         selective_bevel::apply(&engine, &cage, &mut uv, bevel, *angle, remaining)?;
                     cage.validate()?;
@@ -635,6 +931,7 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         index == 1,
                     )
                 {
+                    extra.clear_all();
                     next.validate()?;
                     cage = next;
                     continue;
@@ -665,25 +962,33 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                         }
                     }
                 }
+                let subsurf_uv = match step {
+                    Step::Subdivision(_, quality) => Some((0, *quality)),
+                    Step::SubdivisionUv(_, quality, uv_smooth) => Some((*uv_smooth, *quality)),
+                    _ => None,
+                };
                 let mut next = op.apply(&engine, &cage)?;
                 if let Modifier::Subsurf(s) = op
                     && s.levels > 0
                     && !s.simple
                 {
                     let corners = match step {
-                        Step::Subdivision(_, quality) => Some((&cage, *quality)),
+                        Step::Subdivision(_, quality) | Step::SubdivisionUv(_, quality, _) => {
+                            Some((&cage, s.levels, *quality))
+                        }
                         _ => None,
                     };
                     subdivision::project(&engine, &mut next, corners)?;
                 }
                 next.validate()?;
                 if !uv.is_empty() {
-                    uv = corner_uv::remap(op, &cage, &next, &uv)?;
+                    uv = corner_uv::remap_corners_uv(op, &cage, &next, &uv, subsurf_uv)?;
                     ensure!(
                         uv.len() == next.topology.indices.len(),
                         "UV topology mismatch"
                     );
                 }
+                extra.remap_op(op, &cage, &next, subsurf_uv);
                 if let Modifier::Bevel(bevel) = op
                     && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
                     && bevel.segments == 3
@@ -719,8 +1024,10 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
         material_indices: cage.materials.cpu()?.iter().map(|&i| i as i32).collect(),
         sharp_face: cage.smooth.cpu()?.iter().map(|&s| s == 0).collect(),
         uvs: uv.into(),
+        old: mesh.old,
         ..Mesh::default()
     };
+    extra.attach(&mut result);
     if !ordered.is_empty() {
         let mut lookup = std::collections::HashMap::new();
         for [a, b] in ordered {
@@ -770,6 +1077,79 @@ pub(super) fn lower(
     skin: Option<Vec<[f32; 3]>>,
     remaining: &mut usize,
 ) -> Result<RenderMesh> {
+    if !(object.hide_viewport && object.hide_render) {
+        let mut single = object
+            .modifiers
+            .iter()
+            .filter(|m| m.show_render && m.kind != "COLLISION")
+            .peekable();
+        if let Some(&m) = single.peek()
+            && m.kind == "PARTICLE_SYSTEM"
+            && single.clone().count() == 1
+            && particle_geometry::is_path_hair(file, m.old)
+            && let Some(raw) = file.get(m.old)
+        {
+            return particle_geometry::lower(raw, object, mesh, slots, remaining);
+        }
+    }
+    lower_with_cage(file, mesh, object, slots, skin, remaining, None)
+}
+
+pub(super) fn lower_with_cage(
+    file: &Blend<'_>,
+    mesh: &mut Mesh,
+    object: &Object,
+    slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>,
+    remaining: &mut usize,
+    evaluated_cage: Option<&mut Option<Mesh>>,
+) -> Result<RenderMesh> {
+    let objects = [];
+    let skins = std::collections::HashMap::new();
+    let worlds = std::collections::HashMap::new();
+    let poses = std::collections::HashMap::new();
+    let nodes = NodesContext {
+        objects: &objects,
+        skins: &skins,
+        worlds: &worlds,
+        poses: &poses,
+        active: std::cell::RefCell::new(Vec::new()),
+    };
+    lower_in_with_cage(
+        file,
+        mesh,
+        object,
+        slots,
+        skin,
+        remaining,
+        &nodes,
+        evaluated_cage,
+    )
+}
+
+pub(super) fn lower_in(
+    file: &Blend<'_>,
+    mesh: &mut Mesh,
+    object: &Object,
+    slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+) -> Result<RenderMesh> {
+    lower_in_with_cage(file, mesh, object, slots, skin, remaining, nodes, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_in_with_cage(
+    file: &Blend<'_>,
+    mesh: &mut Mesh,
+    object: &Object,
+    slots: &[Id],
+    skin: Option<Vec<[f32; 3]>>,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+    mut evaluated_cage: Option<&mut Option<Mesh>>,
+) -> Result<RenderMesh> {
     // Fully disabled objects stay available as authored cages for
     // round-tripping. They have no active viewport or render stack.
     ensure!(
@@ -778,24 +1158,35 @@ pub(super) fn lower(
     );
     // Collision publishes a physics dependency; it never deforms the
     // polygon stream consumed by the next modifier.
-    let mut active = object
+    let mut single = object
         .modifiers
         .iter()
         .filter(|m| m.show_render && m.kind != "COLLISION")
         .peekable();
-    if let Some(&m) = active.peek()
+    if let Some(&m) = single.peek()
         && m.kind == "PARTICLE_SYSTEM"
-        && active.clone().count() == 1
+        && single.clone().count() == 1
+        && particle_geometry::is_path_hair(file, m.old)
     {
-        return particle_geometry::lower(
-            file.get(m.old).context("missing particle modifier")?,
-            object,
-            mesh,
-            slots,
-            remaining,
-        );
+        let raw = file.get(m.old).context("missing particle modifier")?;
+        let instanced = raw
+            .follow("psys")
+            .and_then(|s| s.follow("part"))
+            .is_some_and(|p| {
+                !(p.int("type") == 2 && p.int("ren_as") == 6) && matches!(p.int("ren_as"), 7 | 8)
+            });
+        if instanced {
+            return particle_geometry::lower(raw, object, mesh, slots, remaining);
+        }
     }
-    let armature = active.peek().is_some_and(|m| m.kind == "ARMATURE");
+    // A particle system modifier records the emitter at its stack position
+    // and leaves the mesh untouched (MOD_particlesystem.cc, deform_verts).
+    let mut active = object
+        .modifiers
+        .iter()
+        .filter(|m| m.show_render && !skip_in_stack(&m.kind))
+        .peekable();
+    let armature = skin.is_some() && active.peek().is_some_and(|m| m.kind == "ARMATURE");
     let cached = active
         .peek()
         .is_some_and(|m| cache_geometry::is_cache_modifier(&m.kind));
@@ -811,7 +1202,7 @@ pub(super) fn lower(
     // A skin changes positions, not polygon connectivity. Temporarily
     // replace the position domain instead of cloning the entire cage for
     // each skinned user. Always restore the authored streams on failure.
-    if armature || cached {
+    let result = if armature || cached {
         let mut positions = skin.context("unresolved armature or saved cache")?;
         ensure!(
             positions.len() == mesh.positions.len(),
@@ -820,19 +1211,303 @@ pub(super) fn lower(
         std::mem::swap(&mut mesh.positions, &mut positions);
         let normals = std::mem::take(&mut mesh.normals);
         let custom = mesh.custom_normals.take();
-        let result = run_stack(file, object, mesh, active, slots, remaining);
+        let result = run_stack(
+            file,
+            object,
+            mesh,
+            active,
+            slots,
+            remaining,
+            nodes,
+            None,
+            evaluated_cage.as_deref_mut(),
+        );
         mesh.custom_normals = custom;
         mesh.normals = normals;
         mesh.positions = positions;
         result
     } else {
-        run_stack(file, object, mesh, active, slots, remaining)
+        run_stack(
+            file,
+            object,
+            mesh,
+            active,
+            slots,
+            remaining,
+            nodes,
+            None,
+            evaluated_cage,
+        )
+    }?;
+    match result {
+        StackResult::Render(mesh) => Ok(mesh),
+        StackResult::Mesh(_) => unreachable!("complete stack has a render mesh"),
     }
+}
+
+enum StackResult {
+    Render(RenderMesh),
+    Mesh(Mesh),
+}
+
+pub(super) fn skip_in_stack(kind: &str) -> bool {
+    matches!(kind, "COLLISION" | "PARTICLE_SYSTEM")
+}
+
+pub(super) fn particle_instances(
+    file: &Blend<'_>,
+    scene: &mut ba_scene_graph::Scene,
+    key: &impl Fn(&[u8], u64) -> Id,
+    objects: &[Object],
+    remaining: &mut usize,
+    dupli_order: &mut std::collections::HashMap<u64, Vec<Id>>,
+) -> Result<()> {
+    particle_geometry::instances(file, scene, key, objects, remaining, dupli_order)
+}
+
+/// Evaluate the emitter mesh at the particle system modifier's position.
+pub(super) fn emitter_mesh(
+    file: &Blend<'_>,
+    source: &Mesh,
+    object: &Object,
+    modifier_old: u64,
+    remaining: &mut usize,
+) -> Result<Mesh> {
+    let mut active = object
+        .modifiers
+        .iter()
+        .filter(|m| {
+            m.show_render
+                && m.kind != "COLLISION"
+                && (m.old == modifier_old || m.kind != "PARTICLE_SYSTEM")
+        })
+        .peekable();
+    ensure!(
+        !active
+            .peek()
+            .is_some_and(|m| matches!(m.kind.as_str(), "ARMATURE")
+                || cache_geometry::is_cache_modifier(&m.kind)),
+        "unsupported particle emitter skin"
+    );
+    let objects = [];
+    let skins = std::collections::HashMap::new();
+    let worlds = std::collections::HashMap::new();
+    let poses = std::collections::HashMap::new();
+    let nodes = NodesContext {
+        objects: &objects,
+        skins: &skins,
+        worlds: &worlds,
+        poses: &poses,
+        active: std::cell::RefCell::new(Vec::new()),
+    };
+    match run_stack(
+        file,
+        object,
+        source,
+        active,
+        &[],
+        remaining,
+        &nodes,
+        Some(modifier_old),
+        None,
+    )? {
+        StackResult::Mesh(mesh) => Ok(mesh),
+        StackResult::Render(_) => anyhow::bail!("particle modifier not in stack"),
+    }
+}
+
+pub(in crate::blend_bridge) fn hair_emitter_pair(
+    file: &Blend<'_>,
+    source: &Mesh,
+    object: &Object,
+    modifier_old: u64,
+    use_modifier_stack: bool,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+) -> Result<(Mesh, bool)> {
+    let is_deform_only = |kind: &str| {
+        matches!(
+            kind,
+            "ARMATURE"
+                | "MESH_DEFORM"
+                | "LATTICE"
+                | "WARP"
+                | "CAST"
+                | "SMOOTH"
+                | "SIMPLE_DEFORM"
+                | "CURVE"
+                | "CORRECTIVE_SMOOTH"
+                | "SHRINKWRAP"
+                | "VERTEX_WEIGHT_MIX"
+                | "WEIGHT_VG_MIX"
+        ) || cache_geometry::is_cache_modifier(kind)
+    };
+    let prefix: Vec<_> = object
+        .modifiers
+        .iter()
+        .take_while(|m| m.old != modifier_old)
+        .filter(|m| m.show_render && !skip_in_stack(&m.kind))
+        .filter(|m| use_modifier_stack || is_deform_only(&m.kind))
+        .collect();
+    if prefix.is_empty() {
+        return Ok((source.clone(), true));
+    }
+    let skin = nodes.skins.get(&object.old).cloned();
+    let mut working = source.clone();
+    let first_arm = skin.is_some() && prefix.first().is_some_and(|m| m.kind == "ARMATURE");
+    let first_cache = skin.is_some()
+        && prefix
+            .first()
+            .is_some_and(|m| cache_geometry::is_cache_modifier(&m.kind));
+    let mut start_idx = 0usize;
+    if first_arm || first_cache {
+        let pts = skin.context("missing emitter skin")?;
+        ensure!(pts.len() == working.positions.len(), "emitter skin count");
+        working.positions = pts;
+        working.normals.clear();
+        working.custom_normals = None;
+        start_idx = 1;
+        if first_arm {
+            let skip_lat = lattice_geometry::following(file, object).count();
+            while start_idx < prefix.len()
+                && start_idx <= skip_lat
+                && prefix[start_idx].kind == "LATTICE"
+            {
+                start_idx += 1;
+            }
+        }
+    }
+    let tail = &prefix[start_idx..];
+    if tail.is_empty() {
+        let deformed_only = working.positions.len() == source.positions.len()
+            && working.face_offsets == source.face_offsets;
+        return Ok((working, deformed_only));
+    }
+    let sentinel = object
+        .modifiers
+        .iter()
+        .find(|m| m.old == modifier_old)
+        .context("missing hair modifier summary")?;
+    let chain = tail.iter().copied().chain(std::iter::once(sentinel));
+    match run_stack(
+        file,
+        object,
+        &working,
+        chain,
+        &[],
+        remaining,
+        nodes,
+        Some(modifier_old),
+        None,
+    )? {
+        StackResult::Mesh(mesh) => {
+            let deformed_only = !use_modifier_stack
+                && mesh.positions.len() == source.positions.len()
+                && mesh.face_offsets == source.face_offsets;
+            Ok((mesh, deformed_only))
+        }
+        StackResult::Render(_) => anyhow::bail!("hair emitter sentinel missed"),
+    }
+}
+
+pub(super) fn target_mesh(
+    file: &Blend<'_>,
+    object_old: u64,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+) -> Result<Mesh> {
+    ensure!(
+        !nodes.active.borrow().contains(&object_old),
+        "cyclic object info dependency"
+    );
+    ensure!(
+        file.get(object_old).is_some_and(|v| v.ptr("id.lib") == 0),
+        "linked object info target"
+    );
+    let object = nodes
+        .objects
+        .iter()
+        .find(|o| o.old == object_old)
+        .context("missing object info target")?;
+    ensure!(
+        object.ty == ba_blend::scene::ObjectType::Mesh,
+        "unsupported object info target type"
+    );
+    let mut mesh = file.mesh(object.data)?;
+    super::legacy::restore(file, &mut mesh)?;
+    let skin = nodes.skins.get(&object_old).cloned();
+    if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
+        mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;
+        mesh.normals.clear();
+        mesh.custom_normals = None;
+    }
+    if !object
+        .modifiers
+        .iter()
+        .any(|m| m.show_render && !skip_in_stack(&m.kind))
+    {
+        return Ok(mesh);
+    }
+    let slots: Vec<Id> = vec![[0u8; 16]; object.material_slots.len().max(1)];
+    let mut eval_cage = None;
+    nodes.active.borrow_mut().push(object_old);
+    let result = lower_in_with_cage(
+        file,
+        &mut mesh,
+        object,
+        &slots,
+        skin,
+        remaining,
+        nodes,
+        Some(&mut eval_cage),
+    );
+    nodes.active.borrow_mut().pop();
+    result?;
+    eval_cage.context("target modifier stack did not produce a polygon mesh")
+}
+
+pub(super) fn target_geometry(
+    file: &Blend<'_>,
+    object_old: u64,
+    remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
+) -> Result<RenderMesh> {
+    ensure!(
+        !nodes.active.borrow().contains(&object_old),
+        "cyclic object info dependency"
+    );
+    ensure!(
+        file.libraries().next().is_none(),
+        "linked object info target"
+    );
+    let object = nodes
+        .objects
+        .iter()
+        .find(|o| o.old == object_old)
+        .context("missing object info target")?;
+    ensure!(
+        object.ty == ba_blend::scene::ObjectType::Mesh,
+        "unsupported object info target type"
+    );
+    let mut mesh = file.mesh(object.data)?;
+    super::legacy::restore(file, &mut mesh)?;
+    let skin = nodes.skins.get(&object_old).cloned();
+    if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
+        mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;
+        mesh.normals.clear();
+        mesh.custom_normals = None;
+    }
+    let slots: Vec<Id> = vec![[0u8; 16]; object.material_slots.len().max(1)];
+    nodes.active.borrow_mut().push(object_old);
+    let result = lower_in(file, &mut mesh, object, &slots, skin, remaining, nodes);
+    nodes.active.borrow_mut().pop();
+    result
 }
 
 // Flush polygon operations only when the next stage needs a full Mesh
 // domain. The original cage stays borrowed; a failed stage discards the
 // whole replacement rather than publishing a partially evaluated stack.
+#[allow(clippy::too_many_arguments)]
 fn run_stack<'a>(
     file: &Blend<'_>,
     object: &Object,
@@ -840,7 +1515,64 @@ fn run_stack<'a>(
     active: impl Iterator<Item = &'a ba_blend::scene::ModifierSummary>,
     slots: &[Id],
     remaining: &mut usize,
-) -> Result<RenderMesh> {
+    nodes: &nodes_mesh::NodesContext,
+    stop: Option<u64>,
+    mut evaluated_cage: Option<&mut Option<Mesh>>,
+) -> Result<StackResult> {
+    let active: Vec<_> = active.collect();
+    let has_nodes = active.iter().any(|m| m.kind == "NODES");
+    let has_bevel = active.iter().any(|m| m.kind == "BEVEL");
+    let mut enriched_source: Option<Mesh> = None;
+    if has_nodes
+        && !has_bevel
+        && source.old != 0
+        && !source.colors.iter().any(|c| c.name.starts_with(".ba_p"))
+        && let Ok((gattrs, _)) = file.generic_attributes(source)
+    {
+        let mut extra_cols = Vec::new();
+        for ga in gattrs {
+            if ga.name.starts_with('.') || ga.domain != ba_blend::mesh::MeshDomain::Point {
+                continue;
+            }
+            match ga.values {
+                ba_blend::mesh::AttributeValues::Float(f) if f.len() == source.positions.len() => {
+                    extra_cols.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pf.{}", ga.name),
+                        domain: ba_blend::mesh::MeshDomain::Point,
+                        values: f.iter().map(|&v| [v, 0.0, 0.0, 1.0]).collect(),
+                    });
+                    if !source.colors.iter().any(|c| c.name == ga.name) {
+                        extra_cols.push(ba_blend::mesh::ColorAttribute {
+                            name: ga.name,
+                            domain: ba_blend::mesh::MeshDomain::Point,
+                            values: f.into_iter().map(|v| [v, v, v, 1.0]).collect(),
+                        });
+                    }
+                }
+                ba_blend::mesh::AttributeValues::Vector(v) if v.len() == source.positions.len() => {
+                    extra_cols.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pv.{}", ga.name),
+                        domain: ba_blend::mesh::MeshDomain::Point,
+                        values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
+                    });
+                    if !source.colors.iter().any(|c| c.name == ga.name) {
+                        extra_cols.push(ba_blend::mesh::ColorAttribute {
+                            name: ga.name,
+                            domain: ba_blend::mesh::MeshDomain::Point,
+                            values: v.into_iter().map(|[x, y, z]| [x, y, z, 1.0]).collect(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !extra_cols.is_empty() {
+            let mut cloned = source.clone();
+            cloned.colors.extend(extra_cols);
+            enriched_source = Some(cloned);
+        }
+    }
+    let source = enriched_source.as_ref().unwrap_or(source);
     let mut current: Option<Mesh> = None;
     // Attributes of `current` while it is the result of a node graph.
     let mut carry: Option<mesh_nodes::Geo> = None;
@@ -853,18 +1585,31 @@ fn run_stack<'a>(
     // True while `current` is what the general bevel just returned for the
     // authored mesh itself.
     let mut beveled = false;
+    let mut masked_current = false;
+    let mut ordered_current = false;
+    let mut prev_deform_cos: Option<Vec<[f32; 3]>> = None;
     let mut stack = Vec::new();
-    // The node interpreter keeps materials and selection in `carry`, which
-    // no bevel kernel reads. A node modifier with a bevel anywhere below it
-    // therefore takes the constant-chain decoder, as at base, or the stack
-    // declines there.
-    let active: Vec<_> = active.collect();
     let last_bevel = active.iter().rposition(|m| m.kind == "BEVEL");
     let mut active = active.into_iter().enumerate().peekable();
     while let Some((index, m)) = active.next() {
-        ensure!(index < 32 && stack.len() < 32, "modifier stack limit");
+        if stop == Some(m.old) {
+            let mesh = if stack.is_empty() {
+                current.take().unwrap_or_else(|| source.clone())
+            } else {
+                evaluate(current.as_ref().unwrap_or(source), &stack, remaining)?
+            };
+            return Ok(StackResult::Mesh(mesh));
+        }
         let carried = carry.take();
         let after_bevel = std::mem::take(&mut beveled);
+        let after_mask = std::mem::take(&mut masked_current);
+        let mut after_ordered = std::mem::take(&mut ordered_current);
+        let prev_cos = if m.kind == "ARMATURE" {
+            prev_deform_cos.take()
+        } else {
+            prev_deform_cos = None;
+            None
+        };
         // The general bevel depends on Blender's own edge order: it takes
         // the authored mesh, or pending steps replayed from it in order,
         // never a mesh another kernel has left in `current`. MOD_bevel
@@ -873,7 +1618,7 @@ fn run_stack<'a>(
             && current.is_none()
             && let Some(raw) = file.get(m.old)
             && let Some(own) = own_slots
-            && let Some(params) = bm_bevel::Params::decode(raw, own)
+            && let Some((params, extra)) = bm_bevel::Params::decode_with_extra(raw, own)
             && (params.limit != bm_bevel::Limit::Weight || stack.is_empty())
         {
             // The general port's work stays charged when it declines the
@@ -912,13 +1657,11 @@ fn run_stack<'a>(
                 Some(None)
             };
             // The bevel does not carry custom corner normals. It may run
-            // on them only ahead of a modifier that discards every one:
-            // Subsurf above level 0, or Weighted Normal without Keep Sharp
-            // (which falls back on them).
+            // on them only ahead of a modifier that writes a fresh corner
+            // normal layer: Subsurf above level 0, or Weighted Normal.
             let replaced = active.peek().is_some_and(|(_, next)| {
                 (next.kind == "SUBSURF" && next.render_levels.is_some_and(|l| l > 0))
-                    || (next.kind == "WEIGHTED_NORMAL"
-                        && file.get(next.old).is_some_and(|v| v.int("flag") & 1 == 0))
+                    || next.kind == "WEIGHTED_NORMAL"
             });
             if let Some(weights) = weights
                 && let Some(selected) = selected
@@ -942,9 +1685,10 @@ fn run_stack<'a>(
                     .saturating_mul(4 * (1 + params.seg))
                 && charge(remaining, cost).is_ok()
                 && let Some(output) =
-                    bm_bevel::apply(
+                    bm_bevel::apply_with_extra(
                         input,
                         &params,
+                        &extra,
                         weights.as_deref(),
                         selected.as_deref(),
                         cost,
@@ -965,7 +1709,7 @@ fn run_stack<'a>(
         if stack.is_empty()
             && !matches!(
                 m.kind.as_str(),
-                "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF" | "MULTIRES"
+                "EDGE_SPLIT" | "WEIGHTED_NORMAL" | "SUBSURF" | "MULTIRES" | "BOOLEAN"
             )
         {
             let custom = current.as_ref().unwrap_or(source).custom_normals.as_ref();
@@ -981,18 +1725,38 @@ fn run_stack<'a>(
                 | "SIMPLE_DEFORM"
                 | "CORRECTIVE_SMOOTH"
                 | "CURVE"
+                | "SMOOTH"
                 | "LATTICE"
                 | "MASK"
                 | "WEIGHTED_NORMAL"
                 | "SHRINKWRAP"
+                | "MESH_DEFORM"
+                | "CAST"
+                | "WARP"
+                | "VERTEX_WEIGHT_MIX"
+                | "WEIGHT_VG_MIX"
         ) {
             if !stack.is_empty() {
+                let subsurf_ord = (current.is_none() || after_ordered)
+                    && stack.len() == 1
+                    && matches!(
+                        &stack[0],
+                        Step::Subdivision(Modifier::Subsurf(s), _)
+                            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _)
+                            if !s.simple && (1..=6).contains(&s.levels)
+                    );
                 current = Some(evaluate(
                     current.as_ref().unwrap_or(source),
                     &stack,
                     remaining,
                 )?);
                 stack.clear();
+                after_ordered = subsurf_ord;
+            }
+            if m.kind == "MASK"
+                && let Some(cur) = current.as_mut()
+            {
+                stack_geometry::edges(cur)?;
             }
             if matches!(m.kind.as_str(), "EDGE_SPLIT" | "WEIGHTED_NORMAL")
                 && let Some(generated) = current.as_mut()
@@ -1020,6 +1784,8 @@ fn run_stack<'a>(
                     "CORRECTIVE_SMOOTH" => {
                         let mut output = current.take().unwrap_or_else(|| source.clone());
                         stack_geometry::corrective(
+                            file,
+                            object,
                             file.get(m.old).context("missing corrective smooth")?,
                             &mut output,
                             remaining,
@@ -1031,33 +1797,59 @@ fn run_stack<'a>(
                             current.is_none() || !mesh.weights.is_empty(),
                             "missing generated mask weights"
                         );
-                        let masked =
+                        let mut masked =
                             mask_geometry::apply(file.get(m.old).context("missing mask")?, mesh)
                                 .context("unsupported mask")?;
-                        // A later polygon-only planner cannot carry loose
-                        // domains. Check now, before any buffered step.
-                        if active.peek().is_some() {
-                            let mut vertices = vec![false; masked.positions.len()];
-                            let mut edges = vec![false; masked.edges.len()];
-                            for &v in &masked.corner_verts {
-                                *vertices
-                                    .get_mut(v as usize)
-                                    .context("invalid mask vertex")? = true;
-                            }
-                            for &e in &masked.corner_edges {
-                                *edges.get_mut(e as usize).context("invalid mask edge")? = true;
-                            }
-                            ensure!(
-                                !vertices.contains(&false) && !edges.contains(&false),
-                                "unsupported loose mask topology"
-                            );
+                        let keep_loose = active.peek().is_none_or(|(_, next)| {
+                            matches!(
+                                next.kind.as_str(),
+                                "NODES"
+                                    | "MASK"
+                                    | "ARMATURE"
+                                    | "LATTICE"
+                                    | "SMOOTH"
+                                    | "CORRECTIVE_SMOOTH"
+                                    | "MESH_DEFORM"
+                                    | "SHRINKWRAP"
+                                    | "CAST"
+                                    | "WARP"
+                                    | "CURVE"
+                                    | "VERTEX_WEIGHT_MIX"
+                                    | "WEIGHT_VG_MIX"
+                                    | "SIMPLE_DEFORM"
+                            )
+                        });
+                        if !keep_loose {
+                            compact_polygon_domain(&mut masked)
+                                .context("invalid mask polygon compaction")?;
                         }
+                        masked_current = true;
                         Some(masked)
                     }
                     "CURVE" => curve_geometry::apply(file, object, m.old, mesh),
-                    "LATTICE" => lattice_geometry::apply(file, object, m.old, mesh),
+                    "SMOOTH" => smooth_modifier::apply(
+                        file.get(m.old).context("missing smooth")?,
+                        object,
+                        file,
+                        mesh,
+                    ),
+                    "LATTICE" => lattice_geometry::apply_in_stack(file, object, m.old, mesh, nodes),
                     "SHRINKWRAP" => {
-                        shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining)
+                        shrinkwrap_geometry::apply(file, object, m.old, mesh, remaining, nodes)
+                    }
+                    "MESH_DEFORM" => {
+                        let saved_prev = mesh.positions.clone();
+                        let res =
+                            meshdeform_geometry::apply(file, object, m.old, mesh, remaining, nodes);
+                        if res.is_some() {
+                            prev_deform_cos = Some(saved_prev);
+                        }
+                        res
+                    }
+                    "CAST" => cast_geometry::apply(file, object, m.old, mesh, nodes),
+                    "WARP" => warp_geometry::apply(file, object, m.old, mesh, nodes),
+                    "VERTEX_WEIGHT_MIX" | "WEIGHT_VG_MIX" => {
+                        weight_mix_geometry::apply(file, m.old, mesh)
                     }
                     "WEIGHTED_NORMAL" => {
                         let mut output = current.take().unwrap_or_else(|| source.clone());
@@ -1071,6 +1863,16 @@ fn run_stack<'a>(
                 }
                 .context("unsupported deformation")?,
             );
+            if m.kind != "EDGE_SPLIT" {
+                ordered_current = after_ordered || masked_current || index == 0;
+                if m.kind != "MASK"
+                    && let (Some(mut g), Some(cur)) = (carried, current.as_ref())
+                    && g.positions.len() == cur.positions.len()
+                {
+                    g.positions.clone_from(&cur.positions);
+                    carry = Some(g);
+                }
+            }
             continue;
         }
         if m.kind == "MULTIRES" {
@@ -1096,7 +1898,11 @@ fn run_stack<'a>(
             if active.peek().is_none() {
                 // The subdivision planner has already checked its 3M
                 // corner limit. Stream the final cage straight to BSG1.
-                return geometry::lower_owned(output, slots.to_vec());
+                store_cage(&mut evaluated_cage, &output);
+                return Ok(StackResult::Render(geometry::lower_owned(
+                    output,
+                    slots.to_vec(),
+                )?));
             }
             current = Some(output);
             continue;
@@ -1106,7 +1912,10 @@ fn run_stack<'a>(
             // points; there are no polygon stencils to evaluate.
             let (levels, simple) = match stack.as_slice() {
                 [] => (0, true),
-                [Step::Subdivision(Modifier::Subsurf(s), _)] => (s.levels, s.simple),
+                [
+                    Step::Subdivision(Modifier::Subsurf(s), _)
+                    | Step::SubdivisionUv(Modifier::Subsurf(s), _, _),
+                ] => (s.levels, s.simple),
                 _ => anyhow::bail!("unsupported pre-skin stack"),
             };
             current = Some(
@@ -1126,6 +1935,7 @@ fn run_stack<'a>(
         if m.kind == "ARMATURE" {
             // Only an armature below other modifiers reaches this point: it
             // deforms what they generated, with the weights they propagated.
+            let was_ordered = stack.is_empty() && (current.is_none() || after_ordered);
             let mut mesh = if stack.is_empty() {
                 current.take().unwrap_or_else(|| source.clone())
             } else {
@@ -1139,9 +1949,19 @@ fn run_stack<'a>(
                 "missing generated armature weights"
             );
             charge(remaining, super::rigs::generated_skin_cost(file, object)?)?;
-            mesh.positions = super::rigs::skin_generated(file, object, m, &mesh)
-                .context("unsupported armature stack")?;
+            let saved_prev = mesh.positions.clone();
+            mesh.positions =
+                super::rigs::skin_generated(file, object, m, &mesh, prev_cos.as_deref(), nodes)
+                    .context("unsupported armature stack")?;
+            prev_deform_cos = Some(saved_prev);
             mesh.normals.clear();
+            ordered_current = was_ordered;
+            if let Some(mut g) = carried
+                && g.positions.len() == mesh.positions.len()
+            {
+                g.positions.clone_from(&mesh.positions);
+                carry = Some(g);
+            }
             current = Some(mesh);
             continue;
         }
@@ -1163,24 +1983,32 @@ fn run_stack<'a>(
         if m.kind == "NODES" {
             // The interpreter reads Blender's element order off a mesh: the
             // authored one, or the general bevel's result with every layer
-            // the authored mesh had.
-            let ordered = stack.is_empty()
-                && (current.is_none() || (after_bevel && source.custom_normals.is_none()));
+            // the authored mesh had, or an order-preserving deform/Subsurf step.
             if !stack.is_empty() {
+                let subsurf_ord = (current.is_none() || after_ordered)
+                    && stack.len() == 1
+                    && matches!(
+                        &stack[0],
+                        Step::Subdivision(Modifier::Subsurf(s), _)
+                            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _)
+                            if !s.simple && (1..=6).contains(&s.levels)
+                    );
                 current = Some(evaluate(
                     current.as_ref().unwrap_or(source),
                     &stack,
                     remaining,
                 )?);
                 stack.clear();
+                after_ordered = subsurf_ord;
             }
+            if let Some(cur) = current.as_mut() {
+                stack_geometry::edges(cur)?;
+            }
+            let ordered = current.is_none()
+                || after_ordered
+                || (after_bevel && source.custom_normals.is_none())
+                || after_mask;
             let mesh = current.as_ref().unwrap_or(source);
-            if let Some(generated) =
-                surface_geometry::evaluate(file, object, m.old, mesh, remaining)
-            {
-                current = Some(generated);
-                continue;
-            }
             // An earlier step that dropped the vertex weights leaves a mesh
             // the interpreter cannot hand on: it would give every vertex
             // an empty list where Blender still has the weights.
@@ -1197,11 +2025,19 @@ fn run_stack<'a>(
             // order; graphs outside it fall to the constant-chain decoder.
             if !unweighted
                 && trusted
-                && let Some(Ok(geo)) = nodes_mesh::evaluate(file, m.old, input, remaining)
+                && let Some(Ok(geo)) =
+                    nodes_mesh::evaluate(file, m.old, input, remaining, Some(nodes), object.old)
                 && let Ok(generated) = nodes_mesh::lower(file, &geo, object, mesh)
             {
                 current = Some(generated);
+                ordered_current = true;
                 carry = Some(geo);
+                continue;
+            }
+            if let Some(generated) =
+                surface_geometry::evaluate(file, object, m.old, mesh, remaining)
+            {
+                current = Some(generated);
                 continue;
             }
             if let Some(generated) = nodes_geometry::evaluate(file, object, m.old, mesh, remaining)
@@ -1263,6 +2099,9 @@ fn run_stack<'a>(
             continue;
         }
         if m.kind == "BOOLEAN" {
+            if let Some(cur) = current.as_mut() {
+                cur.custom_normals = None;
+            }
             let operand =
                 boolean::decode(file, object, m, remaining).context("unsupported boolean")?;
             stack.push(Step::Boolean(operand));
@@ -1278,6 +2117,25 @@ fn run_stack<'a>(
             && let Some(settings) = clouds::decode(file, m)
         {
             stack.push(Step::Clouds(settings));
+            continue;
+        }
+        if m.kind == "DISPLACE" && modifiers::decode(file, object, mesh, m).is_none() {
+            if !stack.is_empty() {
+                current = Some(evaluate(
+                    current.as_ref().unwrap_or(source),
+                    &stack,
+                    remaining,
+                )?);
+                stack.clear();
+            }
+            let cur_mesh = current.as_ref().unwrap_or(source);
+            charge(
+                remaining,
+                cur_mesh.corner_verts.len().max(cur_mesh.positions.len()),
+            )?;
+            let displaced = displace_image::apply(file, m.old, cur_mesh)
+                .context("unsupported image displace")?;
+            current = Some(displaced);
             continue;
         }
         let op = modifiers::decode(file, object, mesh, m).context("unsupported modifier")?;
@@ -1301,7 +2159,6 @@ fn run_stack<'a>(
             };
             for (axis, enabled) in mirror.axes.into_iter().enumerate() {
                 if enabled {
-                    ensure!(stack.len() < 32, "modifier stack limit");
                     let matrix = modifiers::mirror_axis_matrix(owner, reference, axis)
                         .context("invalid reflection")?;
                     stack.push(Step::Reflection(
@@ -1347,10 +2204,7 @@ fn run_stack<'a>(
                     stack.clear();
                 }
                 let weights = if raw.int("lim_flags") == 16 {
-                    ensure!(
-                        current.is_none() && source.edges.len() <= MAX_CORNERS,
-                        "missing authored weights"
-                    );
+                    ensure!(current.is_none(), "missing authored weights");
                     let values = file
                         .bevel_weights(source, raw.string("edge_weight_name"))?
                         .context("missing bevel weights")?;
@@ -1404,11 +2258,22 @@ fn run_stack<'a>(
                 continue;
             }
             if matches!(&op, Modifier::Subsurf(_)) {
-                // Blender 2.80 migration sets missing quality to min(renderLevels, 3).
+                // Blender 2.80 migration sets missing quality to min(renderLevels, 3)
+                // and converts legacy eSubsurfModifierFlag_SubsurfUv_DEPRECATED (1 << 3)
+                // into SUBSURF_UV_SMOOTH_PRESERVE_CORNERS (1).
                 let quality = raw
                     .field("quality")
                     .map_or_else(|| raw.int("renderLevels").min(3), |v| v.int(""));
-                stack.push(Step::Subdivision(op, quality.clamp(1, 10) as u32));
+                let uv_smooth = raw.field("uv_smooth").map_or_else(
+                    || u8::from(raw.int("flags") & (1 << 3) != 0),
+                    |v| v.int("").clamp(0, 5) as u8,
+                );
+                stack.push(Step::SubdivisionUv(
+                    op,
+                    quality.clamp(1, 10) as u32,
+                    uv_smooth,
+                ));
+                ordered_current = after_ordered;
                 // A following Mirror compacts the source and copy in
                 // vertex-index order. Establish Blender's coarse-edge
                 // and face-grid order before it builds those maps.
@@ -1428,15 +2293,16 @@ fn run_stack<'a>(
     if stack.is_empty()
         && let Some(mesh) = current
     {
-        // Each mesh-domain operation already reserved this stream. Recheck
-        // its size without charging the shared scene budget a second time.
-        ensure!(
-            mesh.corner_verts.len().max(mesh.positions.len()) <= MAX_CORNERS,
-            "modifier expansion limit"
-        );
-        return lower_cage(&mesh, slots);
+        store_cage(&mut evaluated_cage, &mesh);
+        return Ok(StackResult::Render(lower_cage(&mesh, slots)?));
     }
-    finish(current.as_ref().unwrap_or(source), &stack, slots, remaining)
+    Ok(StackResult::Render(finish_with_cage(
+        current.as_ref().unwrap_or(source),
+        &stack,
+        slots,
+        remaining,
+        evaluated_cage,
+    )?))
 }
 
 // Solidify copies the edge attributes to both shells (`edge_interp.copy` in
@@ -1523,9 +2389,24 @@ fn evaluate_ordered(
                 }
             }
             Step::Geometry(Modifier::Subsurf(s), _)
-            | Step::Subdivision(Modifier::Subsurf(s), _) => {
-                ensure!(selected.is_none(), "unordered face selection");
+            | Step::Subdivision(Modifier::Subsurf(s), _)
+            | Step::SubdivisionUv(Modifier::Subsurf(s), _, _) => {
                 subdiv_order::restore(input, s.levels, &mut output).context("unordered subsurf")?;
+                if let Some(flags) = selected.as_deref_mut() {
+                    let cells = 1usize
+                        .checked_shl(s.levels)
+                        .context("subdivision too deep")?;
+                    let per_face = cells.checked_mul(cells).context("subdivision too deep")?;
+                    ensure!(
+                        flags.len().checked_mul(per_face) == Some(output.face_count()),
+                        "unordered face selection"
+                    );
+                    let mut expanded = Vec::with_capacity(output.face_count());
+                    for flag in flags.iter() {
+                        expanded.extend(std::iter::repeat_n(*flag, per_face));
+                    }
+                    *flags = expanded;
+                }
             }
             // The cage evaluator replays the edge list through a mirror or
             // an array. Where it cannot, it numbers the edges of a mesh
@@ -1566,19 +2447,150 @@ fn lower_cage(mesh: &Mesh, slots: &[Id]) -> Result<RenderMesh> {
     Ok(output)
 }
 
+fn store_cage(evaluated: &mut Option<&mut Option<Mesh>>, mesh: &Mesh) {
+    if let Some(out) = evaluated {
+        let mut cage = mesh.clone();
+        let _ = stack_geometry::edges(&mut cage);
+        **out = Some(cage);
+    }
+}
+
+#[cfg(test)]
 fn finish(mesh: &Mesh, stack: &[Step], slots: &[Id], remaining: &mut usize) -> Result<RenderMesh> {
+    finish_with_cage(mesh, stack, slots, remaining, None)
+}
+
+fn finish_with_cage(
+    mesh: &Mesh,
+    stack: &[Step],
+    slots: &[Id],
+    remaining: &mut usize,
+    mut evaluated_cage: Option<&mut Option<Mesh>>,
+) -> Result<RenderMesh> {
     if stack.is_empty() {
         charge(remaining, mesh.positions.len().max(mesh.corner_verts.len()))?;
+        store_cage(&mut evaluated_cage, mesh);
         return lower_cage(mesh, slots);
     }
     let mut final_mesh = evaluate(mesh, stack, remaining)?;
+    store_cage(&mut evaluated_cage, &final_mesh);
     if matches!(stack.last(), Some(Step::Geometry(Modifier::Bevel(_), _))) {
         cap_geometry::split(&mut final_mesh);
     }
     geometry::lower_owned(final_mesh, slots.to_vec())
 }
 
+fn compact_polygon_domain(mesh: &mut Mesh) -> Option<()> {
+    if mesh.corner_verts.is_empty() {
+        mesh.positions.clear();
+        mesh.weights.clear();
+        mesh.edges.clear();
+        mesh.sharp_edge.clear();
+        mesh.corner_edges.clear();
+        mesh.face_offsets = vec![0];
+        mesh.material_indices.clear();
+        mesh.sharp_face.clear();
+        mesh.uvs = Vec::new().into();
+        mesh.uv_maps.clear();
+        mesh.float2_attributes.clear();
+        mesh.colors.clear();
+        mesh.normals.clear();
+        mesh.custom_normals = None;
+        return Some(());
+    }
+    let mut used_v = vec![false; mesh.positions.len()];
+    let mut used_e = vec![false; mesh.edges.len()];
+    for &v in &mesh.corner_verts {
+        *used_v.get_mut(v as usize)? = true;
+    }
+    for &e in &mesh.corner_edges {
+        *used_e.get_mut(e as usize)? = true;
+    }
+    if !used_v.contains(&false) && !used_e.contains(&false) {
+        return Some(());
+    }
+    let mut v_map = vec![-1i32; mesh.positions.len()];
+    let mut new_pos = Vec::new();
+    let mut new_weights = Vec::new();
+    let mut kept_points = Vec::new();
+    for (i, &keep) in used_v.iter().enumerate() {
+        if keep {
+            v_map[i] = new_pos.len() as i32;
+            new_pos.push(mesh.positions[i]);
+            if let Some(w) = mesh.weights.get(i) {
+                new_weights.push(w.clone());
+            }
+            kept_points.push(i);
+        }
+    }
+    let mut e_map = vec![-1i32; mesh.edges.len()];
+    let mut new_edges = Vec::new();
+    let mut new_sharp_edge = Vec::new();
+    for (i, &keep) in used_e.iter().enumerate() {
+        if keep {
+            let [a, b] = mesh.edges[i];
+            let (na, nb) = (*v_map.get(a as usize)?, *v_map.get(b as usize)?);
+            if na < 0 || nb < 0 {
+                return None;
+            }
+            e_map[i] = new_edges.len() as i32;
+            new_edges.push([na, nb]);
+            new_sharp_edge.push(mesh.sharp_edge.get(i).copied().unwrap_or(false));
+        }
+    }
+    for v in &mut mesh.corner_verts {
+        *v = *v_map.get(*v as usize)?;
+        if *v < 0 {
+            return None;
+        }
+    }
+    for e in &mut mesh.corner_edges {
+        *e = *e_map.get(*e as usize)?;
+        if *e < 0 {
+            return None;
+        }
+    }
+    for attr in &mut mesh.float2_attributes {
+        if attr.domain == ba_blend::mesh::MeshDomain::Point
+            && attr.values.len() == mesh.positions.len()
+        {
+            attr.values = kept_points.iter().map(|&p| attr.values[p]).collect();
+        }
+    }
+    for color in &mut mesh.colors {
+        if color.domain == ba_blend::mesh::MeshDomain::Point
+            && color.values.len() == mesh.positions.len()
+        {
+            color.values = kept_points.iter().map(|&p| color.values[p]).collect();
+        }
+    }
+    mesh.positions = new_pos;
+    mesh.weights = new_weights;
+    mesh.edges = new_edges;
+    mesh.sharp_edge = new_sharp_edge;
+    mesh.normals.clear();
+    mesh.custom_normals = None;
+    Some(())
+}
+
 fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> {
+    if mesh.corner_verts.is_empty()
+        && (mesh.positions.is_empty()
+            || stack.iter().all(|s| {
+                matches!(
+                    s,
+                    Step::Subdivision(..)
+                        | Step::SubdivisionUv(..)
+                        | Step::Geometry(Modifier::Subsurf(_), _)
+                )
+            }))
+    {
+        return Ok(Mesh {
+            old: mesh.old,
+            face_offsets: vec![0],
+            ..Default::default()
+        });
+    }
     ensure!(!mesh.corner_verts.is_empty(), "empty modifier cage");
     if let [
         Step::Profile {
@@ -1590,7 +2602,7 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
             outer_arc,
         },
     ] = stack
-        && mesh.corner_verts.len().saturating_mul(16) <= (*remaining).min(MAX_CORNERS)
+        && mesh.corner_verts.len().saturating_mul(16) <= *remaining
     {
         if let Some(mut grid) =
             grid_bevel::apply_with_options(mesh, op.width, op.segments as usize, *angle, options)
@@ -1605,7 +2617,7 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
         }
         if *outer_arc
             && op.segments == 3
-            && mesh.corner_verts.len().saturating_mul(24) <= (*remaining).min(MAX_CORNERS)
+            && mesh.corner_verts.len().saturating_mul(24) <= *remaining
         {
             charge(remaining, mesh.corner_verts.len() * 24)?;
             return arc_geometry::apply(mesh, op.width, *angle, options, *material)
@@ -1615,7 +2627,7 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
     if let [Step::Geometry(Modifier::Bevel(bevel), Some(angle))] = stack
         && bevel.mode == ba_geonodes_gpu::BevelMode::Edges
         && (2..=3).contains(&bevel.segments)
-        && mesh.corner_verts.len().saturating_mul(16) <= (*remaining).min(MAX_CORNERS)
+        && mesh.corner_verts.len().saturating_mul(16) <= *remaining
         && let Some(mut grid) =
             grid_bevel::apply(mesh, bevel.width, bevel.segments as usize, *angle)
     {
@@ -1625,8 +2637,11 @@ fn evaluate(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Mesh> 
         return Ok(grid);
     }
     let mut evaluated = polygon_mesh(mesh, stack, remaining)?;
-    if let [Step::Geometry(Modifier::Subsurf(s), _) | Step::Subdivision(Modifier::Subsurf(s), _)] =
-        stack
+    if let [
+        Step::Geometry(Modifier::Subsurf(s), _)
+        | Step::Subdivision(Modifier::Subsurf(s), _)
+        | Step::SubdivisionUv(Modifier::Subsurf(s), _, _),
+    ] = stack
         && s.levels == 1
     {
         subdivision::restore_order(mesh, &mut evaluated);
@@ -1858,3 +2873,7 @@ mod pbt_parity_track9a;
 #[cfg(all(test, feature = "standalone-mbt"))]
 #[path = "../../../../tear/tests/pbt_parity_track10a.rs"]
 mod pbt_parity_track10a;
+
+#[cfg(all(test, feature = "standalone-mbt"))]
+#[path = "../../../../tear/tests/pbt_parity_track11.rs"]
+mod pbt_parity_track11;

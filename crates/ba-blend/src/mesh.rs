@@ -438,48 +438,18 @@ impl Blend<'_> {
             .get(mesh.old)
             .filter(|v| v.ty() == "Mesh")
             .ok_or(Error::Invalid("missing mesh ID"))?;
-        if id.field("attribute_storage").is_none() {
-            return Ok((Vec::new(), false));
-        }
         let endian = self.header().endian;
-        let attrs = read_storage_attrs(self, id)?;
+        let has_storage = id.field("attribute_storage").is_some();
+        let attrs = if has_storage {
+            read_storage_attrs(self, id)?
+        } else {
+            Vec::new()
+        };
         let stored = id
             .field("attribute_storage")
             .map_or(0, |storage| storage.int("dna_attributes_num"));
-        let mut complete = usize::try_from(stored).is_ok_and(|count| count == attrs.len());
-        // Files before 5.1.19 have the storage struct but keep attributes in
-        // CustomData layers, which are not decoded here.
-        if stored == 0 && !mesh.positions.is_empty() {
-            complete = false;
-        }
-        for names in [
-            ["vert_data", "vdata"],
-            ["edge_data", "edata"],
-            ["face_data", "pdata"],
-            ["corner_data", "ldata"],
-        ] {
-            // Only layers Blender never turns into a named attribute leave
-            // the list complete: legacy topology, vertex groups, origin
-            // indices, caches, multires grids and custom normals. Generic
-            // layers, legacy UVs and colors, face maps, bevel weights,
-            // creases, masks, skin vertices (`mesh_skin_to_generic`) and
-            // Freestyle marks all become attributes when the file loads.
-            if read_layers(self, id, &names)?.iter().any(|layer| {
-                !matches!(
-                    layer.layer_type,
-                    0 | 2 | 3 | 4 | 7 | 8 | 13 | 14 | 18 | 19 | 23 | 25..=28 | 31 | 33 | 35 | 39..=41
-                )
-            }) {
-                complete = false;
-            }
-        }
-        // A single-value attribute can describe a very large array; bound
-        // the expanded bytes as mesh extraction does.
-        let mut budget = self
-            .as_bytes()
-            .len()
-            .saturating_mul(8)
-            .clamp(16 << 20, 512 << 20);
+        let mut complete =
+            !has_storage || usize::try_from(stored).is_ok_and(|count| count == attrs.len());
         let mut out = Vec::new();
         for attr in attrs {
             if matches!(
@@ -499,15 +469,6 @@ impl Blend<'_> {
                     continue;
                 }
             };
-            let size = match attr.data_type {
-                0 => 1,
-                3 | 5 => 4,
-                7 => 12,
-                _ => 0,
-            };
-            budget = budget
-                .checked_sub(count.saturating_mul(size))
-                .ok_or(Error::Invalid("mesh expansion limit"))?;
             let values = match attr.data_type {
                 0 => AttributeValues::Bool(decode_attr(&attr, Some(count), |b| Ok(b[0] != 0))?),
                 3 => {
@@ -519,6 +480,10 @@ impl Blend<'_> {
                 7 => AttributeValues::Vector(decode_attr(&attr, Some(count), |b| {
                     decode_f32::<3>(b, endian)
                 })?),
+                DT_FLOAT2 | DT_COLOR_BYTE | DT_COLOR_FLOAT => {
+                    // Already decoded into `Mesh::float2_attributes` / `uv_maps` and `Mesh::colors`.
+                    continue;
+                }
                 _ => {
                     complete = false;
                     continue;
@@ -530,6 +495,145 @@ impl Blend<'_> {
                 values,
                 single: attr.single,
             });
+        }
+
+        // Files before 5.1.19 store generic attributes in CustomData layers.
+        let flayers = read_layers(self, id, &["face_data", "pdata"])?;
+        let mpoly: Option<&[u8]> = flayers
+            .iter()
+            .find(|layer| layer.layer_type == CD_MPOLY)
+            .map(|layer| layer.bytes)
+            .or_else(|| id.data("mpoly"));
+        let faces_n = field_count(id, "faces_num", "totpoly")?;
+        let (_, face_order) = extract_face_offsets(
+            self,
+            id,
+            &[],
+            mpoly,
+            faces_n,
+            mesh.corner_verts.len(),
+            endian,
+        )
+        .unwrap_or_default();
+        if !face_order.is_empty() {
+            complete = false;
+        }
+        let vlayers = read_layers(self, id, &["vert_data", "vdata"])?;
+        if vlayers.iter().any(|l| l.layer_type == CD_MVERT) || id.ptr("mvert") != 0 {
+            // Legacy MVert/MEdge flags synthesize selection/sharpness layers on load.
+            complete = false;
+        }
+        for (names, domain, count) in [
+            (
+                ["vert_data", "vdata"],
+                MeshDomain::Point,
+                mesh.positions.len(),
+            ),
+            (["edge_data", "edata"], MeshDomain::Edge, mesh.edges.len()),
+            (["face_data", "pdata"], MeshDomain::Face, mesh.face_count()),
+            (
+                ["corner_data", "ldata"],
+                MeshDomain::Corner,
+                mesh.corner_verts.len(),
+            ),
+        ] {
+            for layer in read_layers(self, id, &names)? {
+                if layer.name.is_empty()
+                    || matches!(
+                        layer.name,
+                        "position" | ".edge_verts" | ".corner_vert" | ".corner_edge"
+                    )
+                    || out
+                        .iter()
+                        .any(|a: &GenericAttribute| a.name == layer.name && a.domain == domain)
+                {
+                    if !matches!(
+                        layer.layer_type,
+                        0 | 2 | 3 | 4 | 7 | 8 | 10 | 11 | 13 | 14 | 16 | 17 | 18 | 19 | 23
+                            | 25..=28 | 31 | 33 | 35 | 39..=41 | 46..=50
+                    ) {
+                        complete = false;
+                    }
+                    continue;
+                }
+                if !face_order.is_empty() && matches!(domain, MeshDomain::Face | MeshDomain::Corner)
+                {
+                    complete = false;
+                    continue;
+                }
+                let values = match layer.layer_type {
+                    CD_PROP_BOOL => {
+                        if layer_count(Some(count), &layer, 1, 0).is_err() {
+                            complete = false;
+                            continue;
+                        }
+                        AttributeValues::Bool(
+                            layer.bytes[..count].iter().map(|&b| b != 0).collect(),
+                        )
+                    }
+                    CD_PROP_INT32 => {
+                        if layer_count(Some(count), &layer, 4, 0).is_err() {
+                            complete = false;
+                            continue;
+                        }
+                        AttributeValues::Int(
+                            (0..count)
+                                .map(|i| i32_at(layer.bytes, i * 4, endian))
+                                .collect::<Result<_>>()?,
+                        )
+                    }
+                    10 => {
+                        if layer_count(Some(count), &layer, 4, 0).is_err() {
+                            complete = false;
+                            continue;
+                        }
+                        AttributeValues::Float(
+                            (0..count)
+                                .map(|i| f32_at(layer.bytes, i * 4, endian))
+                                .collect::<Result<_>>()?,
+                        )
+                    }
+                    CD_PROP_FLOAT3 => {
+                        if layer_count(Some(count), &layer, 12, 0).is_err() {
+                            complete = false;
+                            continue;
+                        }
+                        AttributeValues::Vector(
+                            (0..count)
+                                .map(|i| decode_f32::<3>(&layer.bytes[i * 12..i * 12 + 12], endian))
+                                .collect::<Result<_>>()?,
+                        )
+                    }
+                    CD_MLOOPUV | CD_PROP_FLOAT2 | CD_PROP_BYTE_COLOR | CD_PROP_COLOR
+                    | CD_PROP_INT32_2D => continue,
+                    0
+                    | 2
+                    | 3
+                    | 4
+                    | 7
+                    | 8
+                    | 13
+                    | 14
+                    | 18
+                    | 19
+                    | 23
+                    | 25..=28
+                    | 31
+                    | 33
+                    | 35
+                    | 39..=41 => continue,
+                    _ => {
+                        complete = false;
+                        continue;
+                    }
+                };
+                out.push(GenericAttribute {
+                    name: layer.name.to_owned(),
+                    domain,
+                    values,
+                    single: false,
+                });
+            }
         }
         Ok((out, complete))
     }
@@ -662,12 +766,7 @@ impl Blend<'_> {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        let faces_n = field_count(
-            id,
-            "faces_num",
-            "totpoly",
-            self.as_bytes().len().min(64 << 20),
-        )?;
+        let faces_n = field_count(id, "faces_num", "totpoly")?;
         let (_, order) = extract_face_offsets(
             self,
             id,
@@ -924,13 +1023,12 @@ struct RawLayer<'a> {
 fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     let header = blend.header();
     let endian = header.endian;
-    let max_elements = blend.as_bytes().len().min(64 << 20);
     let old = id.old();
     let name = id.id_name().to_string();
-    let verts_n = field_count(id, "verts_num", "totvert", max_elements)?;
-    let edges_n = field_count(id, "edges_num", "totedge", max_elements)?;
-    let faces_n = field_count(id, "faces_num", "totpoly", max_elements)?;
-    let corners_n = field_count(id, "corners_num", "totloop", max_elements)?;
+    let verts_n = field_count(id, "verts_num", "totvert")?;
+    let edges_n = field_count(id, "edges_num", "totedge")?;
+    let faces_n = field_count(id, "faces_num", "totpoly")?;
+    let corners_n = field_count(id, "corners_num", "totloop")?;
 
     let attrs = read_storage_attrs(blend, id)?;
     let vlayers = read_layers(blend, id, &["vert_data", "vdata"])?;
@@ -938,45 +1036,6 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     let flayers = read_layers(blend, id, &["face_data", "pdata"])?;
     let clayers = read_layers(blend, id, &["corner_data", "ldata"])?;
 
-    // A single-value layer can represent a very large logical array.
-    // Bound aggregate expanded storage before decoding any such layers.
-    let counts = [verts_n, edges_n, faces_n, corners_n].map(|n| n.unwrap_or(0));
-    let mut budget = blend
-        .as_bytes()
-        .len()
-        .saturating_mul(8)
-        .clamp(16 << 20, 512 << 20);
-    let mut charge = |count: usize, stride: usize| -> Result<()> {
-        budget = budget
-            .checked_sub(count.saturating_mul(stride))
-            .ok_or(Error::Invalid("mesh expansion limit"))?;
-        Ok(())
-    };
-    for ((layers, n), stride) in [&vlayers, &elayers, &flayers, &clayers]
-        .into_iter()
-        .zip(counts)
-        .zip([48, 10, 10, 8])
-    {
-        charge(n, stride)?;
-        for l in layers {
-            match l.layer_type {
-                CD_PROP_COLOR | CD_PROP_BYTE_COLOR => charge(n, 16)?,
-                CD_PROP_FLOAT2 | CD_MLOOPUV => charge(n, 8)?,
-                _ => {}
-            }
-        }
-    }
-    for attr in &attrs {
-        let n = counts
-            .get(attr.domain as usize)
-            .copied()
-            .unwrap_or(attr.count);
-        match attr.data_type {
-            DT_COLOR_BYTE | DT_COLOR_FLOAT => charge(n, 16)?,
-            DT_FLOAT2 => charge(n, 8)?,
-            _ => {}
-        }
-    }
     let positions = extract_positions(blend, id, &attrs, &vlayers, verts_n, endian)?;
     let edges = extract_edges(blend, id, &attrs, &elayers, edges_n, endian)?;
     let corners_expected = corners_n;
@@ -1155,7 +1214,7 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         endian,
     )?;
 
-    let vertex_groups = extract_vertex_group_names(id);
+    let vertex_groups = extract_vertex_group_names(blend, id);
     let weights = extract_weights(blend, id, &vlayers, positions.len(), &vertex_groups, endian)?;
     let mut custom_normals = custom_normals(
         &attrs,
@@ -1897,7 +1956,7 @@ fn srgb_to_linear(byte: u8) -> f32 {
     }
 }
 
-fn extract_vertex_group_names(id: Value<'_>) -> Vec<String> {
+fn extract_vertex_group_names(blend: &Blend<'_>, id: Value<'_>) -> Vec<String> {
     let mut names: Vec<String> = id
         .list("vertex_group_names")
         .map(|group| group.string("name").to_string())
@@ -1907,6 +1966,18 @@ fn extract_vertex_group_names(id: Value<'_>) -> Vec<String> {
             .list("defbase")
             .map(|group| group.string("name").to_string())
             .collect();
+    }
+    if names.is_empty() {
+        let mesh_old = id.old();
+        if let Some(ob) = blend
+            .ids("OB")
+            .find(|o| o.ptr("data") == mesh_old && o.ptr("defbase.first") != 0)
+        {
+            names = ob
+                .list("defbase")
+                .map(|group| group.string("name").to_string())
+                .collect();
+        }
     }
     names
 }
@@ -1940,7 +2011,6 @@ fn extract_weights(
     if bytes.len() < need {
         return Err(Error::Invalid("truncated vertex weights"));
     }
-    let mut remaining = blend.as_bytes().len() / 8;
     let mut weights = vec_capacity(vertex_count)?;
     for vertex in 0..vertex_count {
         let base = vertex
@@ -1953,9 +2023,6 @@ fn extract_weights(
         }
         let totweight = usize::try_from(totweight_i)
             .map_err(|_| Error::Invalid("vertex weight count too large"))?;
-        remaining = remaining
-            .checked_sub(totweight)
-            .ok_or(Error::Invalid("vertex weight count too large"))?;
         if totweight == 0 {
             weights.push(Vec::new());
             continue;
@@ -2205,17 +2272,8 @@ fn push_color(list: &mut Vec<ColorAttribute>, value: ColorAttribute) {
     list.push(value);
 }
 
-fn field_count(
-    mesh: Value<'_>,
-    new_name: &str,
-    old_name: &str,
-    max_elements: usize,
-) -> Result<Option<usize>> {
-    let count = optional_count(mesh, new_name, old_name)?;
-    if count.is_some_and(|n| n > max_elements) {
-        return Err(Error::Invalid("mesh too large"));
-    }
-    Ok(count)
+fn field_count(mesh: Value<'_>, new_name: &str, old_name: &str) -> Result<Option<usize>> {
+    optional_count(mesh, new_name, old_name)
 }
 
 fn optional_count(mesh: Value<'_>, new_name: &str, old_name: &str) -> Result<Option<usize>> {
@@ -2269,9 +2327,6 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, mesh: Value<'a>) -> Result<Vec<R
         .ok_or(Error::Invalid("missing mesh attributes"))?;
     if count > block.count {
         return Err(Error::Invalid("bad attribute count"));
-    }
-    if count > 65536 {
-        return Err(Error::Invalid("too many mesh attributes"));
     }
     let mut attrs = vec_capacity(count)?;
     let header = blend.header();
@@ -2375,9 +2430,6 @@ fn read_layers<'a>(
     }
     let count = usize::try_from(count_i)
         .map_err(|_| Error::Invalid("custom data layer count too large"))?;
-    if count > 65536 {
-        return Err(Error::Invalid("too many mesh layers"));
-    }
     let ptr = custom.ptr("layers");
     if ptr == 0 {
         return Err(Error::Invalid("missing custom data layers"));

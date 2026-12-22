@@ -21,8 +21,6 @@ use std::collections::{HashMap, HashSet};
 
 #[path = "cutters.rs"]
 mod cutters;
-const MAX_OPERANDS: usize = 64;
-const WORK_FACTOR: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
@@ -264,10 +262,7 @@ fn decode_operand(
     let mut parent = raw.ptr("parent");
     let mut seen = HashSet::new();
     while parent != 0 {
-        ensure!(
-            seen.len() < 256 && seen.insert(parent),
-            "invalid boolean operand parent chain"
-        );
+        ensure!(seen.insert(parent), "invalid boolean operand parent chain");
         let value = file.get(parent).context("missing boolean operand parent")?;
         ensure!(
             value.ty() == "Object",
@@ -314,10 +309,7 @@ fn decode_operand(
     // variable-size mesh streams into the stack.
     let points = usize::try_from(data.int("verts_num").max(data.int("totvert")))?;
     let corners = usize::try_from(data.int("corners_num").max(data.int("totloop")))?;
-    super::charge(
-        remaining,
-        points.saturating_add(corners).saturating_mul(WORK_FACTOR),
-    )?;
+    super::charge(remaining, points.saturating_add(corners))?;
     let mesh = file
         .mesh(operand.data)
         .with_context(|| format!("boolean operand mesh '{}'", operand.name))?;
@@ -439,11 +431,10 @@ pub(super) fn decode(
         operands.push(find_object(file, ptr)?);
     } else if flag & 4 != 0 {
         let ptr = value.ptr("collection");
-        operands = cutters::collection(file, ptr, object.old, MAX_OPERANDS)?;
+        operands = cutters::collection(file, ptr, object.old)?;
     } else {
         bail!("unsupported boolean operand type");
     }
-    ensure!(operands.len() <= MAX_OPERANDS, "too many boolean operands");
     let mut meshes = Vec::with_capacity(operands.len());
     for operand in &operands {
         meshes.push(decode_operand(file, object, operand, remaining)?);
@@ -497,7 +488,7 @@ pub(super) fn solver_triangles(points: &[[f32; 3]], output: &mut Vec<[usize; 3]>
                 .iter()
                 .map(|&p| [n1.dot(Vec3::from_array(p)), n2.dot(Vec3::from_array(p))])
                 .collect();
-            if !corner_tris::polyfill(&coords, output, corner_tris::WORK) {
+            if !corner_tris::polyfill(&coords, output) {
                 crate::triangulate::triangles(n, |i| points[i], output)?;
             }
         }
@@ -975,8 +966,7 @@ pub(super) fn apply(
     let input_work = base_vertices
         .saturating_add(base_corners)
         .saturating_add(operand_vertices)
-        .saturating_add(operand_corners)
-        .saturating_mul(WORK_FACTOR);
+        .saturating_add(operand_corners);
     super::charge(remaining, input_work)?;
 
     let base = prepare_target(cage, uv)?;
@@ -1337,6 +1327,99 @@ pub(super) fn apply(
 }
 
 #[cfg(test)]
+pub(super) struct TestBoxResult {
+    pub positions: Vec<[f32; 3]>,
+    pub faces: Vec<Vec<u32>>,
+}
+
+#[cfg(test)]
+pub(super) fn test_box_boolean(
+    operation: u8,
+    base_center: [f32; 3],
+    base_half: [f32; 3],
+    cutter_center: [f32; 3],
+    cutter_half: [f32; 3],
+) -> Result<TestBoxResult> {
+    const BOX: [[u32; 4]; 6] = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ];
+    let box_points = |center: [f32; 3], half: [f32; 3]| -> Vec<[f32; 3]> {
+        let mut out = Vec::with_capacity(8);
+        for z in [-1., 1.] {
+            for y in [-1., 1.] {
+                for x in [-1., 1.] {
+                    out.push([
+                        center[0] + x * half[0],
+                        center[1] + y * half[1],
+                        center[2] + z * half[2],
+                    ]);
+                }
+            }
+        }
+        // Reorder the corner scan into the shared BOX corner indexing.
+        let order = [0usize, 1, 3, 2, 4, 5, 7, 6];
+        order.into_iter().map(|i| out[i]).collect()
+    };
+    let make_mesh = |half: [f32; 3]| BlendMesh {
+        positions: box_points([0.; 3], half),
+        corner_verts: BOX.iter().flatten().map(|&v| v as i32).collect(),
+        face_offsets: (0..=6).map(|i| i * 4).collect(),
+        material_indices: vec![0; 6],
+        sharp_face: vec![false; 6],
+        ..Default::default()
+    };
+    let engine = Engine::cpu();
+    let positions = box_points(base_center, base_half);
+    let mut topology = Topology::default();
+    for face in BOX {
+        topology.push(&face);
+    }
+    let cage = Cage::from_parts(
+        &engine,
+        engine.upload(
+            &positions
+                .iter()
+                .map(|&p| Vec4::new(p[0], p[1], p[2], 1.))
+                .collect::<Vec<_>>(),
+        )?,
+        engine.upload::<Vec2>(&[])?,
+        topology,
+        engine.upload(&[0u32; 6])?,
+        engine.upload(&[1u32; 6])?,
+    )?;
+    let operation = match operation % 3 {
+        0 => Operation::Intersect,
+        1 => Operation::Union,
+        _ => Operation::Difference,
+    };
+    let operand = Operand {
+        operation,
+        meshes: vec![OperandMesh {
+            mesh: make_mesh(cutter_half),
+            matrix: Mat4::from_translation(Vec3::from_array(cutter_center)),
+            reflected: false,
+            material_remap: vec![0],
+        }],
+    };
+    let mut uv = Vec::new();
+    let mut remaining = usize::MAX;
+    let cage = apply(&engine, &cage, &mut uv, &operand, &mut remaining)?;
+    let positions = cage
+        .positions
+        .cpu()?
+        .iter()
+        .map(|p| p.truncate().to_array())
+        .collect();
+    let faces = cage.topology.faces().map(|face| face.to_vec()).collect();
+    Ok(TestBoxResult { positions, faces })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -1683,7 +1766,7 @@ mod tests {
     }
 
     #[test]
-    fn collection_rejects_overflow_non_mesh_and_missing() -> Result<()> {
+    fn collection_reports_non_mesh_and_missing() -> Result<()> {
         let bytes = include_bytes!("../../tests/fixtures/eval/track4.blend");
         let file = Blend::parse(bytes)?;
         let scene = file.ids("SC").next().context("scene")?;
@@ -1694,16 +1777,11 @@ mod tests {
             .find(|o| o.name == "Copies")
             .context("Copies")?
             .old;
-        let err = cutters::collection(&file, collection, copies, 2)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("too many boolean operands"), "{err}");
-        assert!(cutters::collection(&file, collection, copies, 0).is_err());
-        let err = cutters::collection(&file, collection, 0, 64)
+        let err = cutters::collection(&file, collection, copies)
             .unwrap_err()
             .to_string();
         assert!(err.contains("non-mesh"), "{err}");
-        assert!(cutters::collection(&file, 0, 0, 64).is_err());
+        assert!(cutters::collection(&file, 0, 0).is_err());
         Ok(())
     }
 

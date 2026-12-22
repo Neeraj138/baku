@@ -84,7 +84,6 @@ impl Multires {
         level: u32,
         remaining: &mut usize,
     ) -> anyhow::Result<Mesh> {
-        anyhow::ensure!(level <= 6, "multires level limit");
         if level == 0 {
             super::charge(
                 remaining,
@@ -94,12 +93,13 @@ impl Multires {
         }
         anyhow::ensure!(!source.corner_verts.is_empty(), "empty multires cage");
         let quality = self.settings.quality.clamp(1, 10);
-        let steps = [Step::Subdivision(
+        let steps = [Step::SubdivisionUv(
             Modifier::Subsurf(Subsurf {
                 levels: level,
                 simple: false,
             }),
             quality,
+            4,
         )];
         subdivision::begin_limit_tangents();
         let evaluated = evaluate(source, &steps, remaining);

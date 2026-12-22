@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use ba_anim::rig::Rig;
 use ba_blend::{
-    Blend, Value,
+    Blend,
     library::resolve_file_libraries,
     mesh::Mesh,
     scene::{Object, ObjectType},
@@ -69,14 +69,23 @@ pub(super) fn evaluate_pose(
                 }
             }
         }
-        if o.ty != ObjectType::Mesh {
-            continue;
-        }
         if let Some(v) = file.get(o.old)
             && v.int("partype") & 15 == 7
             && !v.string("parsubstr").is_empty()
         {
             groups.entry(o.parent_old).or_default();
+        }
+        if o.ty != ObjectType::Mesh {
+            continue;
+        }
+        for m in o
+            .modifiers
+            .iter()
+            .filter(|m| m.show_render && m.kind == "ARMATURE")
+        {
+            if let Some(target) = m.target {
+                groups.entry(target).or_default();
+            }
         }
         let Some(first) = o.modifiers.iter().find(|m| m.show_render) else {
             continue;
@@ -110,7 +119,7 @@ pub(super) fn evaluate_pose(
     let engine = Engine::cpu();
     // Rig::read materializes a separate basis and key deltas per skinned
     // object, even for linked users of one cage. Account before binding.
-    let mut remaining = 8_000_000usize;
+    let mut remaining = usize::MAX;
     for (id, users) in groups {
         let Some(&arm) = by_old.get(&id) else {
             continue;
@@ -243,24 +252,6 @@ pub(super) fn generated_skin_cost(file: &Blend<'_>, object: &Object) -> Result<u
     Ok(corners.max(verts.saturating_mul(keys.saturating_add(1))))
 }
 
-/// Whether an enabled driver of `object` can change where the rig puts it.
-/// Only visibility flags and material slots are known not to; the pose
-/// drivers of the armature itself (`posed`) are the ones the rig runs.
-fn driven(object: Value<'_>, posed: bool) -> bool {
-    const FCURVE_MUTED: i64 = 1 << 4;
-    const FCURVE_DISABLED: i64 = 1 << 10;
-    object.follow("adt").is_some_and(|adt| {
-        adt.list("drivers").any(|curve| {
-            let path = curve.string("rna_path");
-            curve.int("flag") & (FCURVE_MUTED | FCURVE_DISABLED) == 0
-                && !["hide_", "material_slots", "active_material"]
-                    .iter()
-                    .any(|harmless| path.starts_with(harmless))
-                && !(posed && path.starts_with("pose.bones["))
-        })
-    })
-}
-
 /// Deform a mesh generated earlier in the object's stack with its armature
 /// modifier at the saved frame. The base mesh skin of `evaluate` cannot be
 /// reused: the generated vertices carry their own weights.
@@ -269,16 +260,12 @@ pub(super) fn skin_generated(
     object: &Object,
     modifier: &ba_blend::scene::ModifierSummary,
     mesh: &Mesh,
+    prev_positions: Option<&[[f32; 3]]>,
+    nodes: &super::eval::nodes_mesh::NodesContext,
 ) -> Result<Vec<[f32; 3]>> {
-    ensure!(file.libraries().next().is_none(), "linked rig");
     ensure!(
-        object
-            .modifiers
-            .iter()
-            .filter(|m| m.kind == "ARMATURE")
-            .count()
-            == 1,
-        "several armature modifiers"
+        file.get(object.old).is_some_and(|v| v.ptr("id.lib") == 0),
+        "linked rig"
     );
     let raw = file
         .get(modifier.old)
@@ -290,12 +277,29 @@ pub(super) fn skin_generated(
     let target = modifier
         .target
         .context("armature modifier without target")?;
-    let objects: Vec<Object> = file.objects().collect();
+    ensure!(
+        object
+            .modifiers
+            .iter()
+            .filter(|m| m.kind == "ARMATURE" && m.target == Some(target))
+            .count()
+            == 1,
+        "several armature modifiers for the same rig"
+    );
+    let objects: Vec<Object> = if nodes.objects.is_empty() {
+        file.objects().collect()
+    } else {
+        nodes.objects.to_vec()
+    };
     let unique = |name: &str| objects.iter().filter(|o| o.name == name).count() == 1;
     let arm = objects
         .iter()
         .find(|o| o.old == target && o.ty == ObjectType::Armature)
         .context("missing armature")?;
+    ensure!(
+        file.get(arm.old).is_some_and(|v| v.ptr("id.lib") == 0),
+        "linked rig"
+    );
     ensure!(
         unique(&arm.name) && unique(&object.name),
         "ambiguous rig names"
@@ -308,64 +312,73 @@ pub(super) fn skin_generated(
         .or_else(|| file.ids("SC").next())
         .context("missing scene")?;
     let frame = scene.int("r.cfra") as i32 as f32 + scene.float("r.subframe");
-    // Blender looks the mask group up on the mesh being deformed, which the
-    // binding below does not see.
-    ensure!(
-        raw.string("defgrp_name").is_empty(),
-        "unsupported generated skin mask"
-    );
-    // Everything whose transform or pose reaches the skin: the mesh and the
-    // armature, the parent of each object reached, and whatever a bone
-    // constraint of a reached armature aims at. The rig places all of them
-    // by their own channels and object parents, so constraints, vertex and
-    // bone parents and curve paths on any of them are declined (an object
-    // constraint's own targets then never matter). So are drivers: the rig
-    // runs none but the armature's own pose drivers, a stored channel is
-    // the driver's value at the saved frame only, and the frame evaluated
-    // can be another. A mesh parented as a skeleton also gets a deform
-    // modifier before its own.
-    let mut reached = HashSet::new();
-    let mut pending = vec![object.old, arm.old];
-    while let Some(old) = pending.pop() {
-        if old == 0 || !reached.insert(old) {
-            continue;
-        }
-        let value = file
-            .get(old)
-            .filter(|value| value.ty() == "Object")
-            .context("missing object in the skin's dependencies")?;
-        let parent = value.follow("parent");
-        ensure!(
-            (value.ptr("parent") == 0 || parent.is_some_and(|p| p.ty() == "Object"))
-                && parent.is_none_or(|p| {
-                    let kind = value.int("partype") & 15;
-                    (kind == 0 || (kind == 4 && old != object.old)) && p.int("type") != 2
-                })
-                && !value
-                    .list("constraints")
-                    .any(super::eval::lattice_geometry::constrains)
-                && !driven(value, old == arm.old),
-            "unsupported generated skin space"
-        );
-        pending.push(value.ptr("parent"));
-        for data in value
-            .follow("pose")
-            .into_iter()
-            .flat_map(|pose| pose.list("chanbase"))
-            .flat_map(|channel| channel.list("constraints"))
-            .filter_map(|constraint| constraint.follow("data"))
-        {
-            pending.extend([data.ptr("tar"), data.ptr("poletar")]);
-            pending.extend(data.list("targets").map(|target| target.ptr("tar")));
+
+    if nodes.worlds.is_empty() {
+        let mut reached = HashSet::new();
+        let mut pending = vec![object.old, arm.old];
+        while let Some(old) = pending.pop() {
+            if old == 0 || !reached.insert(old) {
+                continue;
+            }
+            let value = file
+                .get(old)
+                .filter(|value| value.ty() == "Object")
+                .context("missing object in the skin's dependencies")?;
+            let parent = value.follow("parent");
+            ensure!(
+                (value.ptr("parent") == 0 || parent.is_some_and(|p| p.ty() == "Object"))
+                    && parent.is_none_or(|p| {
+                        let kind = value.int("partype") & 15;
+                        (kind == 0 || (kind == 4 && old != object.old)) && p.int("type") != 2
+                    })
+                    && !value
+                        .list("constraints")
+                        .any(super::eval::lattice_geometry::constrains),
+                "unsupported generated skin space"
+            );
+            pending.push(value.ptr("parent"));
+            for data in value
+                .follow("pose")
+                .into_iter()
+                .flat_map(|pose| pose.list("chanbase"))
+                .flat_map(|channel| channel.list("constraints"))
+                .filter_map(|constraint| constraint.follow("data"))
+            {
+                pending.extend([data.ptr("tar"), data.ptr("poletar")]);
+                pending.extend(data.list("targets").map(|target| target.ptr("tar")));
+            }
         }
     }
+
     let rig = Rig::read(file, &arm.name, &[&object.name])?;
     let skin = rig.skins().first().context("missing skin")?;
-    ensure!(skin.mask.is_none(), "unsupported generated skin mask");
-    let positions: Vec<Vec3> = mesh.positions.iter().map(|&p| Vec3::from(p)).collect();
+    let use_multi = raw.int("multi") != 0
+        && prev_positions.is_some_and(|prev| prev.len() == mesh.positions.len());
+    let input_coords = if use_multi {
+        prev_positions.unwrap()
+    } else {
+        mesh.positions.as_slice()
+    };
+    let positions: Vec<Vec3> = input_coords.iter().map(|&p| Vec3::from(p)).collect();
     let weights = rig.bind_weights(0, &mesh.vertex_groups, &mesh.weights, &positions)?;
     let pose = rig.evaluate(frame)?;
     let space = pose.skins.first().context("missing skin frame")?;
+    let (to_armature, to_mesh) = if let (Some(&obj_w), Some(&arm_w)) =
+        (nodes.worlds.get(&object.old), nodes.worlds.get(&arm.old))
+        && obj_w.determinant() != 0.0
+        && arm_w.determinant() != 0.0
+    {
+        let arm_to_obj = obj_w.inverse() * arm_w;
+        let obj_to_arm = arm_to_obj.inverse();
+        if arm_to_obj.is_finite() && obj_to_arm.is_finite() {
+            (obj_to_arm, arm_to_obj)
+        } else {
+            (space.to_armature, space.to_mesh)
+        }
+    } else {
+        (space.to_armature, space.to_mesh)
+    };
+
     let engine = Engine::cpu();
     let topology = Topology {
         indices: mesh.corner_verts.iter().map(|&i| i as u32).collect(),
@@ -383,14 +396,45 @@ pub(super) fn skin_generated(
     };
     let mut program = armature.prepare_deform(&engine, &cage, &[])?;
     program.bind_rest(rig.palette_rest().iter().copied());
-    let deformed = program.run_in_space(
-        &engine,
-        &space.palette,
-        &[],
-        space.to_armature,
-        space.to_mesh,
-    )?;
+    let deformed = program.run_in_space(&engine, &space.palette, &[], to_armature, to_mesh)?;
     let points = deformed.positions.cpu()?;
     ensure!(points.iter().all(|p| p.is_finite()), "non-finite skin");
-    Ok(points.iter().map(|p| p.truncate().to_array()).collect())
+
+    let defgrp_name = raw.string("defgrp_name");
+    let invert_vg = raw.int("deformflag") & (1 << 4) != 0;
+    let mask_group = if defgrp_name.is_empty() {
+        None
+    } else {
+        mesh.vertex_groups
+            .iter()
+            .position(|g| g == defgrp_name)
+            .and_then(|i| u32::try_from(i).ok())
+    };
+    let has_dvert = !mesh.weights.is_empty();
+
+    let mut out = Vec::with_capacity(points.len());
+    for (i, p) in points.iter().enumerate() {
+        let co_arm = p.truncate();
+        if let Some(g) = mask_group
+            && has_dvert
+        {
+            let mask_w = mesh
+                .weights
+                .get(i)
+                .and_then(|l| l.iter().find(|&&(idx, _)| idx == g).map(|&(_, w)| w))
+                .unwrap_or(0.0);
+            if use_multi {
+                let prevco_w = if invert_vg { mask_w } else { 1.0 - mask_w };
+                let cur = Vec3::from(mesh.positions[i]);
+                out.push(co_arm.lerp(cur, prevco_w).to_array());
+            } else {
+                let arm_w = if invert_vg { 1.0 - mask_w } else { mask_w };
+                let cur = Vec3::from(mesh.positions[i]);
+                out.push(cur.lerp(co_arm, arm_w).to_array());
+            }
+        } else {
+            out.push(co_arm.to_array());
+        }
+    }
+    Ok(out)
 }

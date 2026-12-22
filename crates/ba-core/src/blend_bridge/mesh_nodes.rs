@@ -8,7 +8,9 @@ use ba_blend::{
     Blend,
     mesh::{AttributeValues, Mesh as BlendMesh, MeshDomain},
 };
+use glam::Mat4;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(super) enum Domain {
@@ -381,6 +383,16 @@ impl Groups {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Instances {
+    /// Each reference is the full geometry a handle instances; `None` is empty.
+    pub references: Vec<Option<Rc<Geo>>>,
+    pub handles: Vec<i32>,
+    pub transforms: Vec<Mat4>,
+    /// Attributes of the instance domain; their `domain` field is a placeholder.
+    pub attrs: Vec<Attr>,
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(super) struct Geo {
     pub positions: Vec<[f32; 3]>,
@@ -401,6 +413,7 @@ pub(super) struct Geo {
     /// Names of the input's UV, float2 and color layers, which only the
     /// lowered mesh carries.
     pub unmodeled: Vec<String>,
+    pub active_uv: Option<String>,
     /// True while the points, edges, faces and corners are the modifier
     /// input's own, in its order: only then do the `unmodeled` layers
     /// still belong to them.
@@ -408,6 +421,10 @@ pub(super) struct Geo {
     /// The input has a custom normal layer (of zeros), which makes the
     /// Normal field follow corner fans; that is not modelled.
     pub custom_normals: bool,
+    /// A point cloud component: only the point domain exists.
+    pub cloud: bool,
+    /// An instances component without mesh data.
+    pub instances: Option<Instances>,
 }
 
 impl Geo {
@@ -417,6 +434,11 @@ impl Geo {
             .len()
             .max(self.edges.len())
             .max(self.corner_verts.len())
+            .max(
+                self.instances
+                    .as_ref()
+                    .map_or(0, |instances| instances.handles.len()),
+            )
     }
 
     pub(super) fn face_count(&self) -> usize {
@@ -500,6 +522,35 @@ impl Geo {
             self.weights.is_empty() || self.weights.len() == self.positions.len(),
             "invalid vertex weights"
         );
+        if self.cloud {
+            ensure!(
+                self.edges.is_empty()
+                    && self.corner_verts.is_empty()
+                    && self.corner_edges.is_empty()
+                    && self.face_offsets.is_empty(),
+                "point cloud with mesh topology"
+            );
+        }
+        if let Some(instances) = &self.instances {
+            ensure!(
+                self.positions.is_empty()
+                    && self.edges.is_empty()
+                    && self.corner_verts.is_empty()
+                    && self.face_offsets.is_empty(),
+                "instances mixed with mesh data"
+            );
+            ensure!(
+                instances.handles.len() == instances.transforms.len()
+                    && instances
+                        .attrs
+                        .iter()
+                        .all(|a| a.data.len() == instances.handles.len())
+                    && instances.handles.iter().all(|&h| {
+                        usize::try_from(h).is_ok_and(|h| h < instances.references.len())
+                    }),
+                "invalid instances"
+            );
+        }
         for attr in &self.attrs {
             ensure!(
                 attr.data.len() == self.domain_size(attr.domain),
@@ -560,8 +611,19 @@ impl Geo {
                 .iter()
                 .chain(&mesh.float2_attributes)
                 .map(|layer| layer.name.clone())
-                .chain(mesh.colors.iter().map(|layer| layer.name.clone()))
+                .chain(
+                    mesh.colors
+                        .iter()
+                        .filter(|layer| !layer.name.starts_with(".ba_"))
+                        .map(|layer| layer.name.clone()),
+                )
                 .collect(),
+            active_uv: mesh
+                .uv_maps
+                .iter()
+                .find(|l| std::sync::Arc::ptr_eq(&mesh.uvs, &l.values))
+                .map(|l| l.name.clone())
+                .or_else(|| (!mesh.uvs.is_empty()).then(|| "UVMap".to_owned())),
             custom_normals,
             ..Geo::default()
         };
@@ -626,6 +688,14 @@ impl Geo {
                     storage,
                 });
             }
+        } else if mesh.old == 0
+            || file
+                .mesh(mesh.old)
+                .ok()
+                .and_then(|orig| file.generic_attributes(&orig).ok())
+                .is_some_and(|(_, complete)| complete)
+        {
+            geo.complete = true;
         }
         // Without them in the file's list, whether the attribute exists and
         // how it is stored is not known; one of zeros is left out.
@@ -662,6 +732,167 @@ impl Geo {
                 storage: Storage::Unsure,
             });
         }
+        let corners_n = geo.corner_verts.len();
+        if mesh.uv_maps.is_empty() && mesh.uvs.len() == corners_n && corners_n > 0 {
+            geo.attrs.push(Attr {
+                name: ".ba_uv.UVMap".into(),
+                domain: Domain::Corner,
+                data: Data::Vector(mesh.uvs.iter().map(|&[u, v]| [u, v, 0.0]).collect()),
+                storage: Storage::Array,
+            });
+        }
+        for layer in &mesh.uv_maps {
+            if layer.domain == MeshDomain::Corner && layer.values.len() == corners_n {
+                let v3: Vec<[f32; 3]> = layer.values.iter().map(|&[u, v]| [u, v, 0.0]).collect();
+                if !geo.attrs.iter().any(|a| a.name == layer.name) {
+                    geo.attrs.push(Attr {
+                        name: layer.name.clone(),
+                        domain: Domain::Corner,
+                        data: Data::Vector(v3.clone()),
+                        storage: Storage::Array,
+                    });
+                }
+                geo.attrs.push(Attr {
+                    name: format!(".ba_uv.{}", layer.name),
+                    domain: Domain::Corner,
+                    data: Data::Vector(v3),
+                    storage: Storage::Array,
+                });
+            }
+        }
+        for layer in &mesh.float2_attributes {
+            if mesh
+                .uv_maps
+                .iter()
+                .any(|u| u.name == layer.name && u.domain == layer.domain)
+            {
+                continue;
+            }
+            let dom = match layer.domain {
+                MeshDomain::Point => Domain::Point,
+                MeshDomain::Edge => Domain::Edge,
+                MeshDomain::Face => Domain::Face,
+                MeshDomain::Corner => Domain::Corner,
+                MeshDomain::Other => continue,
+            };
+            if layer.values.len() == geo.domain_size(dom) {
+                let v3: Vec<[f32; 3]> = layer.values.iter().map(|&[u, v]| [u, v, 0.0]).collect();
+                if !geo.attrs.iter().any(|a| a.name == layer.name) {
+                    geo.attrs.push(Attr {
+                        name: layer.name.clone(),
+                        domain: dom,
+                        data: Data::Vector(v3.clone()),
+                        storage: Storage::Array,
+                    });
+                }
+                geo.attrs.push(Attr {
+                    name: format!(".ba_f2.{}", layer.name),
+                    domain: dom,
+                    data: Data::Vector(v3),
+                    storage: Storage::Array,
+                });
+            }
+        }
+        // Unpack typed `.ba_p*` point/face/corner attributes first so typed
+        // Float/Int/Bool attributes take precedence over shader RGBA copies.
+        for col in mesh.colors.iter().filter(|c| c.name.starts_with(".ba_p")) {
+            let dom = match col.domain {
+                MeshDomain::Point => Domain::Point,
+                MeshDomain::Edge => Domain::Edge,
+                MeshDomain::Face => Domain::Face,
+                MeshDomain::Corner => Domain::Corner,
+                MeshDomain::Other => continue,
+            };
+            if col.values.len() != geo.domain_size(dom) {
+                continue;
+            }
+            if let Some(name) = col.name.strip_prefix(".ba_pf.") {
+                if !geo.attrs.iter().any(|a| a.name == name) {
+                    geo.attrs.push(Attr {
+                        name: name.to_owned(),
+                        domain: dom,
+                        data: Data::Float(col.values.iter().map(|c| c[0]).collect()),
+                        storage: Storage::Array,
+                    });
+                }
+            } else if let Some(name) = col.name.strip_prefix(".ba_pv.") {
+                if !geo.attrs.iter().any(|a| a.name == name) {
+                    geo.attrs.push(Attr {
+                        name: name.to_owned(),
+                        domain: dom,
+                        data: Data::Vector(
+                            col.values.iter().map(|&[x, y, z, _]| [x, y, z]).collect(),
+                        ),
+                        storage: Storage::Array,
+                    });
+                }
+            } else if let Some(name) = col.name.strip_prefix(".ba_pi.") {
+                if !geo.attrs.iter().any(|a| a.name == name) {
+                    geo.attrs.push(Attr {
+                        name: name.to_owned(),
+                        domain: dom,
+                        data: Data::Int(col.values.iter().map(|c| c[0].to_bits() as i32).collect()),
+                        storage: Storage::Array,
+                    });
+                }
+            } else if let Some(name) = col.name.strip_prefix(".ba_pb.")
+                && !geo.attrs.iter().any(|a| a.name == name)
+            {
+                geo.attrs.push(Attr {
+                    name: name.to_owned(),
+                    domain: dom,
+                    data: Data::Bool(col.values.iter().map(|c| c[0] != 0.0).collect()),
+                    storage: Storage::Array,
+                });
+            }
+        }
+        let has_ba_typed: std::collections::HashSet<&str> = mesh
+            .colors
+            .iter()
+            .filter_map(|c| {
+                c.name
+                    .strip_prefix(".ba_pf.")
+                    .or_else(|| c.name.strip_prefix(".ba_pv."))
+                    .or_else(|| c.name.strip_prefix(".ba_pi."))
+                    .or_else(|| c.name.strip_prefix(".ba_pb."))
+            })
+            .collect();
+        for col in mesh.colors.iter().filter(|c| !c.name.starts_with(".ba_p")) {
+            if has_ba_typed.contains(col.name.as_str()) {
+                continue;
+            }
+            let dom = match col.domain {
+                MeshDomain::Point => Domain::Point,
+                MeshDomain::Edge => Domain::Edge,
+                MeshDomain::Face => Domain::Face,
+                MeshDomain::Corner => Domain::Corner,
+                MeshDomain::Other => continue,
+            };
+            if col.values.len() != geo.domain_size(dom) {
+                continue;
+            }
+            let rgb: Vec<[f32; 3]> = col.values.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+            if !geo.attrs.iter().any(|a| a.name == col.name) {
+                geo.attrs.push(Attr {
+                    name: col.name.clone(),
+                    domain: dom,
+                    data: Data::Vector(rgb.clone()),
+                    storage: Storage::Array,
+                });
+            }
+            geo.attrs.push(Attr {
+                name: format!(".ba_col_rgb.{}", col.name),
+                domain: dom,
+                data: Data::Vector(rgb),
+                storage: Storage::Array,
+            });
+            geo.attrs.push(Attr {
+                name: format!(".ba_col_a.{}", col.name),
+                domain: dom,
+                data: Data::Float(col.values.iter().map(|&[_, _, _, a]| a).collect()),
+                storage: Storage::Array,
+            });
+        }
         geo.check()?;
         Ok(geo)
     }
@@ -670,6 +901,8 @@ impl Geo {
     /// evaluated slots show and `slots` the object's material slot IDs;
     /// every material used by a face must be bound to one.
     pub(super) fn to_mesh(&self, materials: &[u64], slots: &[u64]) -> Result<BlendMesh> {
+        ensure!(!self.cloud, "point cloud lowered to mesh");
+        ensure!(self.instances.is_none(), "instances lowered to mesh");
         self.check()?;
         let faces = self.face_count();
         let material_indices = match self.attr("material_index") {
@@ -717,6 +950,154 @@ impl Geo {
         };
         let mut weights = self.weights.clone();
         weights.resize(self.positions.len(), Vec::new());
+        let to_mesh_dom = |d: Domain| match d {
+            Domain::Point => MeshDomain::Point,
+            Domain::Edge => MeshDomain::Edge,
+            Domain::Face => MeshDomain::Face,
+            Domain::Corner => MeshDomain::Corner,
+        };
+        let mut uv_maps = Vec::new();
+        let mut float2_attributes = Vec::new();
+        let mut colors = Vec::new();
+        for attr in &self.attrs {
+            if let Some(name) = attr.name.strip_prefix(".ba_uv.")
+                && attr.domain == Domain::Corner
+                && let Data::Vector(v) = &attr.data
+            {
+                let arc: std::sync::Arc<[[f32; 2]]> =
+                    v.iter().map(|&[x, y, _]| [x, y]).collect::<Vec<_>>().into();
+                uv_maps.push(ba_blend::mesh::Float2Attribute {
+                    name: name.to_owned(),
+                    domain: MeshDomain::Corner,
+                    values: arc.clone(),
+                });
+                float2_attributes.push(ba_blend::mesh::Float2Attribute {
+                    name: name.to_owned(),
+                    domain: MeshDomain::Corner,
+                    values: arc,
+                });
+            } else if let Some(name) = attr.name.strip_prefix(".ba_f2.")
+                && let Data::Vector(v) = &attr.data
+            {
+                let arc: std::sync::Arc<[[f32; 2]]> =
+                    v.iter().map(|&[x, y, _]| [x, y]).collect::<Vec<_>>().into();
+                float2_attributes.push(ba_blend::mesh::Float2Attribute {
+                    name: name.to_owned(),
+                    domain: to_mesh_dom(attr.domain),
+                    values: arc,
+                });
+            } else if let Some(name) = attr.name.strip_prefix(".ba_col_rgb.")
+                && let Data::Vector(rgb) = &attr.data
+            {
+                let a_name = format!(".ba_col_a.{name}");
+                let alpha = self.attr(&a_name).and_then(|a| match &a.data {
+                    Data::Float(f) if a.domain == attr.domain && f.len() == rgb.len() => {
+                        Some(f.as_slice())
+                    }
+                    _ => None,
+                });
+                let vals: Vec<[f32; 4]> = rgb
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &[r, g, b])| [r, g, b, alpha.map_or(1.0, |f| f[i])])
+                    .collect();
+                colors.push(ba_blend::mesh::ColorAttribute {
+                    name: name.to_owned(),
+                    domain: to_mesh_dom(attr.domain),
+                    values: vals,
+                });
+            }
+        }
+        for attr in &self.attrs {
+            if attr.name.starts_with('.')
+                || attr.domain == Domain::Edge
+                || matches!(
+                    attr.name.as_str(),
+                    "position" | "material_index" | "sharp_face" | "sharp_edge"
+                )
+                || colors.iter().any(|c| c.name == attr.name)
+                || float2_attributes.iter().any(|f| f.name == attr.name)
+            {
+                continue;
+            }
+            let dom = to_mesh_dom(attr.domain);
+            let n = self.domain_size(attr.domain);
+            match &attr.data {
+                Data::Float(f) if f.len() == n => {
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pf.{}", attr.name),
+                        domain: dom,
+                        values: f.iter().map(|&v| [v, 0.0, 0.0, 1.0]).collect(),
+                    });
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: attr.name.clone(),
+                        domain: dom,
+                        values: f.iter().map(|&v| [v, v, v, 1.0]).collect(),
+                    });
+                }
+                Data::Vector(v) if v.len() == n => {
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pv.{}", attr.name),
+                        domain: dom,
+                        values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
+                    });
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: attr.name.clone(),
+                        domain: dom,
+                        values: v.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
+                    });
+                }
+                Data::Int(ints) if ints.len() == n => {
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pi.{}", attr.name),
+                        domain: dom,
+                        values: ints
+                            .iter()
+                            .map(|&v| [f32::from_bits(v as u32), 0.0, 0.0, 1.0])
+                            .collect(),
+                    });
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: attr.name.clone(),
+                        domain: dom,
+                        values: ints
+                            .iter()
+                            .map(|&i| {
+                                let v = i as f32;
+                                [v, v, v, 1.0]
+                            })
+                            .collect(),
+                    });
+                }
+                Data::Bool(bools) if bools.len() == n => {
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: format!(".ba_pb.{}", attr.name),
+                        domain: dom,
+                        values: bools
+                            .iter()
+                            .map(|&b| [if b { 1.0 } else { 0.0 }, 0.0, 0.0, 1.0])
+                            .collect(),
+                    });
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: attr.name.clone(),
+                        domain: dom,
+                        values: bools
+                            .iter()
+                            .map(|&b| {
+                                let v = if b { 1.0 } else { 0.0 };
+                                [v, v, v, 1.0]
+                            })
+                            .collect(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let uvs = self
+            .active_uv
+            .as_deref()
+            .and_then(|act| uv_maps.iter().find(|u| u.name == act))
+            .or_else(|| uv_maps.first())
+            .map_or_else(|| Vec::<[f32; 2]>::new().into(), |u| u.values.clone());
         Ok(BlendMesh {
             positions: self.positions.clone(),
             edges: self.edges.clone(),
@@ -732,6 +1113,10 @@ impl Geo {
             sharp_edge: flags("sharp_edge", Domain::Edge, self.edges.len())?,
             vertex_groups: self.groups.clone(),
             weights,
+            uvs,
+            uv_maps,
+            float2_attributes,
+            colors,
             ..BlendMesh::default()
         })
     }
@@ -1082,7 +1467,9 @@ impl Geo {
             materials: self.materials.clone(),
             complete: self.complete,
             unmodeled: self.unmodeled.clone(),
+            active_uv: self.active_uv.clone(),
             custom_normals: self.custom_normals,
+            cloud: self.cloud,
             ..Geo::default()
         };
         let mut corners = Vec::new();
@@ -1407,6 +1794,7 @@ impl Geo {
     pub(super) fn join(parts: &[&Geo], budget: &mut usize) -> Result<Geo> {
         let mut out = Geo {
             complete: parts.iter().all(|p| p.complete),
+            active_uv: parts.iter().find_map(|p| p.active_uv.clone()),
             custom_normals: parts.iter().any(|p| p.custom_normals),
             ..Geo::default()
         };
@@ -1462,7 +1850,6 @@ impl Geo {
             parts
                 .iter()
                 .try_fold(0usize, |sum, p| sum.checked_add(p.domain_size(domain)))
-                .filter(|&sum| sum <= super::MAX_CORNERS)
                 .context("joined geometry limit")
         };
         let totals = [
@@ -1575,4 +1962,406 @@ impl Geo {
         out.check()?;
         Ok(out)
     }
+}
+
+/// Nearest-point query over the triangles of a geometry, using the
+/// closest-point and barycentric rules of `closest_on_tri_to_point_v3`
+/// and `interp_weights_tri_v3`.
+#[derive(Debug)]
+pub(super) struct SurfaceTree {
+    positions: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    order: Vec<u32>,
+    nodes: Vec<SurfaceNode>,
+}
+
+#[derive(Debug)]
+struct SurfaceNode {
+    min: [f32; 3],
+    max: [f32; 3],
+    left: u32,
+    right: u32,
+    start: u32,
+    end: u32,
+}
+
+pub(super) struct ClosestPoint {
+    pub position: [f32; 3],
+    pub distance: f32,
+    pub tri: usize,
+    pub bary: [f32; 3],
+}
+
+fn box_distance_sq(min: [f32; 3], max: [f32; 3], p: [f32; 3]) -> f32 {
+    let mut sum = 0.0f32;
+    for axis in 0..3 {
+        let d = if p[axis] < min[axis] {
+            min[axis] - p[axis]
+        } else if p[axis] > max[axis] {
+            p[axis] - max[axis]
+        } else {
+            0.0
+        };
+        sum += d * d;
+    }
+    sum
+}
+
+impl SurfaceTree {
+    pub(super) fn from_triangles(positions: Vec<[f32; 3]>, tris: Vec<[u32; 3]>) -> Option<Self> {
+        if tris.is_empty() {
+            return None;
+        }
+        let mut order: Vec<u32> = (0..u32::try_from(tris.len()).ok()?).collect();
+        let mut nodes = Vec::new();
+        let mut stack = vec![(0usize, order.len(), u32::MAX, false)];
+        let mut built: Vec<(u32, usize, usize)> = Vec::new();
+        while let Some((start, end, parent, right)) = stack.pop() {
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            for &ti in &order[start..end] {
+                for &vi in &tris[ti as usize] {
+                    let p = positions[vi as usize];
+                    for axis in 0..3 {
+                        min[axis] = min[axis].min(p[axis]);
+                        max[axis] = max[axis].max(p[axis]);
+                    }
+                }
+            }
+            let index = nodes.len() as u32;
+            nodes.push(SurfaceNode {
+                min,
+                max,
+                left: u32::MAX,
+                right: u32::MAX,
+                start: start as u32,
+                end: end as u32,
+            });
+            if parent != u32::MAX {
+                if right {
+                    nodes[parent as usize].right = index;
+                } else {
+                    nodes[parent as usize].left = index;
+                }
+            }
+            built.push((index, start, end));
+            if end - start > 8 {
+                let mut extent = [0.0f32; 3];
+                for axis in 0..3 {
+                    extent[axis] = max[axis] - min[axis];
+                }
+                let axis = if extent[0] >= extent[1] && extent[0] >= extent[2] {
+                    0
+                } else if extent[1] >= extent[2] {
+                    1
+                } else {
+                    2
+                };
+                let centroid = |ti: u32| -> f32 {
+                    let t = tris[ti as usize];
+                    (positions[t[0] as usize][axis]
+                        + positions[t[1] as usize][axis]
+                        + positions[t[2] as usize][axis])
+                        / 3.0
+                };
+                order[start..end].sort_by(|&a, &b| centroid(a).total_cmp(&centroid(b)));
+                let mid = start + (end - start) / 2;
+                stack.push((mid, end, index, true));
+                stack.push((start, mid, index, false));
+            }
+        }
+        Some(Self {
+            positions,
+            tris,
+            order,
+            nodes,
+        })
+    }
+
+    pub(super) fn triangle(&self, tri: usize) -> [u32; 3] {
+        self.tris[tri]
+    }
+
+    pub(super) fn nearest(&self, p: [f32; 3]) -> Option<ClosestPoint> {
+        let mut best: Option<ClosestPoint> = None;
+        let mut best_sq = f32::INFINITY;
+        let mut stack = vec![0u32];
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if box_distance_sq(node.min, node.max, p) > best_sq {
+                continue;
+            }
+            if node.left == u32::MAX {
+                for &ti in &self.order[node.start as usize..node.end as usize] {
+                    let tri = self.tris[ti as usize];
+                    let v1 = self.positions[tri[0] as usize];
+                    let v2 = self.positions[tri[1] as usize];
+                    let v3 = self.positions[tri[2] as usize];
+                    let (position, bary) = closest_on_tri(p, v1, v2, v3);
+                    let d = sub(p, position);
+                    let d2 = dot(d, d);
+                    if d2 < best_sq {
+                        best_sq = d2;
+                        let (position, bary) = if d2 == 0.0 {
+                            (position, interp_weights_tri(v1, v2, v3, position))
+                        } else {
+                            (position, bary)
+                        };
+                        best = Some(ClosestPoint {
+                            position,
+                            distance: d2.sqrt(),
+                            tri: ti as usize,
+                            bary,
+                        });
+                    }
+                }
+            } else {
+                let l = &self.nodes[node.left as usize];
+                let r = &self.nodes[node.right as usize];
+                let dl = box_distance_sq(l.min, l.max, p);
+                let dr = box_distance_sq(r.min, r.max, p);
+                if dl <= dr {
+                    stack.push(node.right);
+                    stack.push(node.left);
+                } else {
+                    stack.push(node.left);
+                    stack.push(node.right);
+                }
+            }
+        }
+        best
+    }
+}
+
+fn closest_on_tri(p: [f32; 3], v1: [f32; 3], v2: [f32; 3], v3: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let ab = sub(v2, v1);
+    let ac = sub(v3, v1);
+    let ap = sub(p, v1);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (v1, [1.0, 0.0, 0.0]);
+    }
+    let bp = sub(p, v2);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (v2, [0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let ab_squared = d1 - d3;
+        if ab_squared == 0.0 {
+            return (v1, [1.0, 0.0, 0.0]);
+        }
+        let v = d1 / ab_squared;
+        return (add(v1, scale(ab, v)), [1.0 - v, v, 0.0]);
+    }
+    let cp = sub(p, v3);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (v3, [0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let ac_squared = d2 - d6;
+        if ac_squared == 0.0 {
+            return (v1, [1.0, 0.0, 0.0]);
+        }
+        let w = d2 / ac_squared;
+        return (add(v1, scale(ac, w)), [1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let bc_squared = (d4 - d3) + (d5 - d6);
+        if bc_squared == 0.0 {
+            return (v2, [0.0, 1.0, 0.0]);
+        }
+        let w = (d4 - d3) / bc_squared;
+        return (add(v2, scale(sub(v3, v2), w)), [0.0, 1.0 - w, w]);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    (
+        add(add(v1, scale(ab, v)), scale(ac, w)),
+        [1.0 - v - w, v, w],
+    )
+}
+
+fn tri_signed_area(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], i: usize, j: usize) -> f32 {
+    0.5 * ((v1[i] - v2[i]) * (v2[j] - v3[j]) + (v1[j] - v2[j]) * (v3[i] - v2[i]))
+}
+
+fn interp_weights_tri(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], co: [f32; 3]) -> [f32; 3] {
+    let n = cross(sub(v2, v1), sub(v3, v1));
+    let (ax, ay, az) = (n[0].abs(), n[1].abs(), n[2].abs());
+    let (i, j) = if az >= ax && az >= ay {
+        (0, 1)
+    } else if ay >= ax && ay >= az {
+        (0, 2)
+    } else {
+        (1, 2)
+    };
+    let mut w = [
+        tri_signed_area(v2, v3, co, i, j),
+        tri_signed_area(v3, v1, co, i, j),
+        tri_signed_area(v1, v2, co, i, j),
+    ];
+    let wtot = w[0] + w[1] + w[2];
+    if wtot != 0.0 {
+        let inv = 1.0 / wtot;
+        for value in &mut w {
+            *value *= inv;
+        }
+        if w.iter().all(|x| x.is_finite()) {
+            return w;
+        }
+    }
+    [1.0 / 3.0; 3]
+}
+
+/// `create_uv_sphere_mesh`: vertex, edge, face and corner order of
+/// `geometry/intern/mesh_primitive_uv_sphere.cc`.
+pub(super) fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Geo {
+    let verts_num = segments * (rings - 1) + 2;
+    let delta_theta = (std::f64::consts::PI / rings as f64) as f32;
+    let delta_phi = (2.0 * std::f64::consts::PI / segments as f64) as f32;
+    let mut cosines = vec![0.0f32; segments + 1];
+    let mut sines = vec![0.0f32; segments + 1];
+    for segment in 1..=segments {
+        let phi = segment as f32 * delta_phi;
+        cosines[segment] = phi.cos();
+        sines[segment] = phi.sin();
+    }
+    let mut positions = vec![[0.0f32; 3]; verts_num];
+    positions[0] = [0.0, 0.0, radius];
+    let mut vert_index = 1usize;
+    for ring in 1..rings {
+        let theta = ring as f32 * delta_theta;
+        let sin_theta = theta.sin();
+        let z = theta.cos();
+        for segment in 1..=segments {
+            let x = sin_theta * cosines[segment];
+            let y = sin_theta * sines[segment];
+            positions[vert_index] = [x * radius, y * radius, z * radius];
+            vert_index += 1;
+        }
+    }
+    positions[verts_num - 1] = [0.0, 0.0, -radius];
+    let mut edges = Vec::with_capacity(segments * (rings * 2 - 1));
+    for segment in 0..segments {
+        edges.push([0, 1 + segment as i32]);
+    }
+    let mut ring_vert_start = 1usize;
+    for ring in 0..rings - 1 {
+        let next_ring_start = ring_vert_start + segments;
+        for segment in 0..segments {
+            edges.push([
+                (ring_vert_start + segment) as i32,
+                (ring_vert_start + (segment + 1) % segments) as i32,
+            ]);
+        }
+        if ring < rings - 2 {
+            for segment in 0..segments {
+                edges.push([
+                    (ring_vert_start + segment) as i32,
+                    (next_ring_start + segment) as i32,
+                ]);
+            }
+        }
+        ring_vert_start += segments;
+    }
+    let last_vert = verts_num - 1;
+    let last_ring_start = last_vert - segments;
+    for segment in 0..segments {
+        edges.push([last_vert as i32, (last_ring_start + segment) as i32]);
+    }
+    let mut face_sizes = Vec::with_capacity(segments * rings);
+    face_sizes.extend(std::iter::repeat_n(3usize, segments));
+    face_sizes.extend(std::iter::repeat_n(4usize, segments * (rings - 2)));
+    face_sizes.extend(std::iter::repeat_n(3usize, segments));
+    let mut face_offsets = Vec::with_capacity(face_sizes.len() + 1);
+    face_offsets.push(0);
+    let mut acc = 0i32;
+    for size in face_sizes {
+        acc += size as i32;
+        face_offsets.push(acc);
+    }
+    let corner_total = acc as usize;
+    let mut corner_verts = vec![0i32; corner_total];
+    let mut corner_edges = vec![0i32; corner_total];
+    let seg_next = |segment: usize| {
+        if segment + 1 == segments {
+            0
+        } else {
+            segment + 1
+        }
+    };
+    let first_ring = 1usize;
+    for segment in 0..segments {
+        let loop_start = segment * 3;
+        let sn = seg_next(segment);
+        corner_verts[loop_start] = 0;
+        corner_edges[loop_start] = segment as i32;
+        corner_verts[loop_start + 1] = (first_ring + segment) as i32;
+        corner_edges[loop_start + 1] = (segments + segment) as i32;
+        corner_verts[loop_start + 2] = (first_ring + sn) as i32;
+        corner_edges[loop_start + 2] = sn as i32;
+    }
+    let rings_vert_start = 1usize;
+    let rings_edge_start = segments;
+    let rings_loop_start = segments * 3;
+    for ring in 1..=rings - 2 {
+        let ring_vert_start = rings_vert_start + (ring - 1) * segments;
+        let ring_edge_start = rings_edge_start + (ring - 1) * segments * 2;
+        let ring_loop_start = rings_loop_start + (ring - 1) * segments * 4;
+        let next_ring_vert_start = ring_vert_start + segments;
+        let next_ring_edge_start = ring_edge_start + segments * 2;
+        let ring_vertical_edge_start = ring_edge_start + segments;
+        for segment in 0..segments {
+            let loop_start = ring_loop_start + segment * 4;
+            let sn = seg_next(segment);
+            corner_verts[loop_start] = (ring_vert_start + segment) as i32;
+            corner_edges[loop_start] = (ring_vertical_edge_start + segment) as i32;
+            corner_verts[loop_start + 1] = (next_ring_vert_start + segment) as i32;
+            corner_edges[loop_start + 1] = (next_ring_edge_start + segment) as i32;
+            corner_verts[loop_start + 2] = (next_ring_vert_start + sn) as i32;
+            corner_edges[loop_start + 2] = (ring_vertical_edge_start + sn) as i32;
+            corner_verts[loop_start + 3] = (ring_vert_start + sn) as i32;
+            corner_edges[loop_start + 3] = (ring_edge_start + segment) as i32;
+        }
+    }
+    let bottom_loop_start = rings_loop_start + segments * (rings - 2) * 4;
+    let last_edge_ring_start = segments * (rings - 2) * 2 + segments;
+    let bottom_edge_fan_start = last_edge_ring_start + segments;
+    let last_index = verts_num - 1;
+    let last_ring_start = last_index - segments;
+    for segment in 0..segments {
+        let loop_start = bottom_loop_start + segment * 3;
+        let sn = seg_next(segment);
+        corner_verts[loop_start] = last_index as i32;
+        corner_edges[loop_start] = (bottom_edge_fan_start + sn) as i32;
+        corner_verts[loop_start + 1] = (last_ring_start + sn) as i32;
+        corner_edges[loop_start + 1] = (last_edge_ring_start + segment) as i32;
+        corner_verts[loop_start + 2] = (last_ring_start + segment) as i32;
+        corner_edges[loop_start + 2] = (bottom_edge_fan_start + segment) as i32;
+    }
+    let faces = face_offsets.len() - 1;
+    let mut geo = Geo {
+        positions,
+        edges,
+        corner_verts,
+        corner_edges,
+        face_offsets,
+        ..Geo::default()
+    };
+    geo.set_attr(
+        "sharp_face",
+        Domain::Face,
+        Data::Bool(vec![true; faces]),
+        Storage::Single,
+    );
+    geo
 }
