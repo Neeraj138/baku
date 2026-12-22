@@ -2,11 +2,15 @@
 //! blend is the prefix (Blender stops at ENDB). Only home resolves source paths.
 //! The child materializes one requested sample at a time under its private scratch.
 use super::policy::{self, ExportError};
-use super::{ASSET_OUTSIDE_ROOT, CACHE, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
+use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
+
 use anyhow::{Context, Result, ensure};
 use ba_blend::scene::ObjectType;
-use ba_core::dom::{Checkpoint, Handle, Kind, NativeEngine};
-use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence, Surface};
+use ba_core::dom::{
+    Checkpoint, Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues,
+    NativeEngine,
+};
+use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence, Surface, droplet_axes};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -141,15 +145,27 @@ fn proxy_layer(kind: &str, name: Option<&str>) -> Result<Layer, String> {
 
 fn sources(engine: &NativeEngine, volumes: bool) -> Result<Vec<Source>, String> {
     let mut result = Vec::new();
+    let scene = engine.active_scene().map_err(|e| e.to_string())?;
+    let mut objects = engine
+        .collection_items(scene, "objects")
+        .map_err(|e| e.to_string())?;
+    objects.reverse();
     let mut visited = BTreeSet::new();
     let mut active_volumes = BTreeSet::new();
-    for handle in engine.items(Kind::Object) {
+    while let Some(handle) = objects.pop() {
         let Ok(ob) = engine.value(handle) else {
             continue;
         };
         let name = ob.id_name().to_owned();
         if !visited.insert(name.clone()) {
             continue;
+        }
+        if ob.int("transflag") & (1 << 8) != 0
+            && let Ok(Some(group)) = engine.ptr(handle, "instance_collection")
+            && let Ok(mut members) = engine.collection_items(group, "all_objects")
+        {
+            members.reverse();
+            objects.extend(members);
         }
         let kind = ObjectType::from_raw(ob.int("type") as i16).as_str();
         if volumes
@@ -524,11 +540,6 @@ impl Bundle {
             .filter(|s| s.layer == Layer::Vdb)
             .map(|s| s.name.as_str())
             .collect();
-        if let Some(first) = volumes.first() {
-            return Err(ExportError::reason(CACHE).with_detail(format!(
-                "external VDB volume '{first}' cannot be bound on farm workers yet"
-            )));
-        }
         let plan = super::linked::Plan::capture(engine, &volumes)?;
         if !inputs.is_empty() {
             let file = PathBuf::from(engine.file_path());
@@ -611,11 +622,6 @@ impl Bundle {
             .filter(|s| s.layer == Layer::Vdb)
             .map(|s| s.name.as_str())
             .collect();
-        if farm && let Some(first) = volumes.first() {
-            return Err(ExportError::reason(CACHE).with_detail(format!(
-                "external VDB volume '{first}' cannot be bound on farm workers yet"
-            )));
-        }
         let plan = if farm {
             let plan = super::linked::Plan::capture(engine, &volumes)?;
             warnings.extend_from_slice(plan.warnings());
@@ -807,11 +813,24 @@ impl Bundle {
                     let Some(span) = &sample.data else { continue };
                     let path = dir.join("sample.vdb");
                     fs::write(&path, &self.bytes[span.clone()])?;
+                    let vol = engine
+                        .find(Kind::Volume, &track.name)
+                        .or_else(|_| {
+                            let ob = engine.find(Kind::Object, &track.name)?;
+                            engine
+                                .ptr(ob, "data")?
+                                .ok_or_else(|| ba_core::dom::ShimError::missing("missing volume data"))
+                        })
+                        .map_err(anyhow::Error::msg)
+                        .context("missing VDB volume")?;
+                    engine
+                        .set_bool(vol, "is_sequence", false)
+                        .map_err(anyhow::Error::msg)?;
+                    engine
+                        .set_volume_filepath(vol, &path.to_string_lossy())
+                        .map_err(anyhow::Error::msg)?;
                     guard.temp_dirs.push(tmp);
-                    anyhow::bail!(
-                        "binding external VDB volume '{}' is not yet wired on the native engine",
-                        track.name
-                    );
+                    continue;
                 }
                 if sample.number == 0 && sample.data.is_none() && track.index.is_some() {
                     let ob = engine
@@ -857,13 +876,22 @@ impl Bundle {
 
 struct Proxy {
     surface: Surface,
+    time: f32,
+    mixed: bool,
+    foam: bool,
+    current: bool,
 }
 
 impl Proxy {
     fn indexed(seq: &Sequence, dir: &Path, layer: Layer, frame: i32) -> Result<Self> {
         let frame = u32::try_from(frame)?;
+        let liquid = layer == Layer::Liquid;
         Ok(Self {
             surface: seq.load(dir, layer, frame)?,
+            time: seq.sample_time(frame),
+            mixed: liquid && seq.mixed,
+            foam: liquid && seq.foam.is_some(),
+            current: liquid && !seq.legacy_foam(),
         })
     }
 
@@ -874,6 +902,10 @@ impl Proxy {
                 mesh: cache.mesh,
                 scalars: vec![],
             },
+            time: 0.,
+            mixed: false,
+            foam: false,
+            current: false,
         })
     }
 }
@@ -1010,7 +1042,13 @@ impl BoundFrame {
         layer: Layer,
         proxy: Proxy,
     ) -> Result<()> {
-        let Proxy { surface, .. } = proxy;
+        let Proxy {
+            mut surface,
+            time,
+            mixed,
+            foam,
+            current,
+        } = proxy;
         let handle = engine
             .find(Kind::Object, object)
             .map_err(anyhow::Error::msg)
@@ -1021,6 +1059,12 @@ impl BoundFrame {
         };
         match kind {
             "MESH" => {
+                let has_foam = current
+                    || surface
+                        .scalars
+                        .iter()
+                        .any(|(key, _)| *key == "foam" || *key == "foam_density");
+                let scalars = std::mem::take(&mut surface.scalars);
                 let mesh = &surface.mesh;
                 ensure!(
                     mesh.vertex_count() <= i32::MAX as usize
@@ -1029,13 +1073,22 @@ impl BoundFrame {
                 );
                 let face_sizes = vec![3i32; mesh.triangle_count()];
                 engine
-                    .mesh_upload(
-                        object,
-                        mesh.positions.as_flattened(),
-                        bytemuck::cast_slice(&mesh.indices),
-                        &face_sizes,
-                        true,
-                    )
+                    .transaction(|engine| {
+                        engine.mesh_upload(
+                            object,
+                            mesh.positions.as_flattened(),
+                            bytemuck::cast_slice(&mesh.indices),
+                            &face_sizes,
+                            true,
+                        )?;
+                        let target = engine.find(Kind::Object, object)?;
+                        if !mesh.positions.is_empty() {
+                            upload_proxy_attributes(
+                                engine, target, mesh, &scalars, time, mixed, foam, has_foam,
+                            )?;
+                        }
+                        Ok(())
+                    })
                     .map_err(anyhow::Error::msg)?;
                 Ok(())
             }
@@ -1061,6 +1114,229 @@ impl BoundFrame {
         self.temp_dirs.clear();
         Ok(())
     }
+}
+
+fn set_point_attr(
+    engine: &mut NativeEngine,
+    target: Handle,
+    name: &str,
+    ty: MeshAttributeType,
+    values: &[f32],
+) -> ba_core::dom::Result<()> {
+    engine.mesh_attribute_set(
+        target,
+        name,
+        MeshAttributeDomain::Point,
+        ty,
+        MeshAttributeValues::Floats(values),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_proxy_attributes(
+    engine: &mut NativeEngine,
+    target: Handle,
+    mesh: &ba_fluid_gpu::mesher::FluidMesh,
+    scalars: &[(&'static str, Vec<f32>)],
+    time: f32,
+    mixed: bool,
+    foam: bool,
+    has_foam: bool,
+) -> ba_core::dom::Result<()> {
+    use ba_core::dom::ShimError;
+    use glam::Vec3;
+
+    if !mesh.indices.is_empty() {
+        let count = mesh.vertex_count();
+        let mut bending = vec![0_f32; count];
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let ix = tri.map(|i| i as usize);
+            for (a, b) in [(ix[0], ix[1]), (ix[1], ix[2]), (ix[2], ix[0])] {
+                let angle = 1. - Vec3::from(mesh.normals[a]).dot(Vec3::from(mesh.normals[b]));
+                bending[a] = bending[a].max(angle);
+                bending[b] = bending[b].max(angle);
+            }
+        }
+        let period = 0.095_f32;
+        let t = (time / period).fract();
+        let alpha = 0.5 + 0.5 * (std::f32::consts::TAU * t).cos();
+        let mut ripple = Vec::with_capacity(count);
+        let mut legacy_foam = if has_foam {
+            Vec::new()
+        } else {
+            Vec::with_capacity(count)
+        };
+        for (i, &angle) in bending.iter().enumerate() {
+            let speed = Vec3::from(mesh.velocities[i]).length();
+            let bend = (3. * angle).clamp(0., 1.);
+            let energy = (speed / (speed + 0.5)).clamp(0., 1.);
+            ripple.push((0.035 + energy * (0.7 + 0.45 * bend)).min(1.));
+            if !has_foam {
+                legacy_foam.push((bend * energy * (mesh.normals[i][2] * 1.2 + 0.13)).clamp(0., 1.));
+            }
+        }
+        let mut coords = Vec::with_capacity(count);
+        for (name, phase) in [("flow_a", t), ("flow_b", (t + 0.5).fract())] {
+            let dt = (phase - 0.5) * period;
+            coords.clear();
+            for (p, v) in mesh.positions.iter().zip(&mesh.velocities) {
+                coords.push((Vec3::from(*p) - dt * Vec3::from(*v)).to_array());
+            }
+            set_point_attr(
+                engine,
+                target,
+                name,
+                MeshAttributeType::FloatVector,
+                coords.as_flattened(),
+            )?;
+        }
+        set_point_attr(
+            engine,
+            target,
+            "flow_mix",
+            MeshAttributeType::Float,
+            &vec![alpha; count],
+        )?;
+        set_point_attr(engine, target, "ripple", MeshAttributeType::Float, &ripple)?;
+        if !has_foam {
+            set_point_attr(
+                engine,
+                target,
+                "foam",
+                MeshAttributeType::Float,
+                &legacy_foam,
+            )?;
+        }
+        set_point_attr(
+            engine,
+            target,
+            "custom_normal",
+            MeshAttributeType::FloatVector,
+            mesh.normals.as_flattened(),
+        )?;
+    }
+
+    set_point_attr(
+        engine,
+        target,
+        "velocity",
+        MeshAttributeType::FloatVector,
+        mesh.velocities.as_flattened(),
+    )?;
+
+    if let (Some((_, radii)), Some((_, kinds))) = (
+        scalars.iter().find(|v| v.0 == "radius"),
+        scalars.iter().find(|v| v.0 == "kind"),
+    ) {
+        let radii = scalars
+            .iter()
+            .find(|v| v.0 == "film_radius")
+            .map_or(radii, |v| &v.1);
+        let limits = scalars.iter().find(|v| v.0 == "wall_limit");
+        let mut axes = Vec::with_capacity(mesh.vertex_count());
+        for ((&r, &kind), &v) in radii.iter().zip(kinds).zip(&mesh.velocities) {
+            let speed = Vec3::from(v).length();
+            let cap = limits.map_or(f32::MAX, |v| v.1[axes.len()]);
+            axes.push(droplet_axes(r, kind, speed, cap));
+        }
+        set_point_attr(
+            engine,
+            target,
+            "drop_axes",
+            MeshAttributeType::FloatVector,
+            axes.as_flattened(),
+        )?;
+    }
+
+    let mut columns: BTreeMap<&'static str, &[f32]> = BTreeMap::new();
+    for (name, values) in scalars {
+        columns.entry(*name).or_insert(values.as_slice());
+    }
+    let is_channel = |name: &str| {
+        matches!(
+            name,
+            "mix_color_r"
+                | "mix_color_g"
+                | "mix_color_b"
+                | "mix_absorption_r"
+                | "mix_absorption_g"
+                | "mix_absorption_b"
+        )
+    };
+    let mut written: BTreeSet<&str> = BTreeSet::new();
+    if !mesh.indices.is_empty() && !has_foam {
+        written.insert("foam");
+    }
+    for (&key, &values) in &columns {
+        if is_channel(key) {
+            continue;
+        }
+        if !mixed && key.starts_with("mix_") {
+            continue;
+        }
+        if !foam && matches!(key, "foam_density" | "foam_edge" | "foam_age") {
+            continue;
+        }
+        if written.insert(key) {
+            set_point_attr(engine, target, key, MeshAttributeType::Float, values)?;
+        }
+    }
+    if mixed {
+        for (attr_name, channels) in [
+            ("mix_color", ["mix_color_r", "mix_color_g", "mix_color_b"]),
+            (
+                "mix_absorption",
+                ["mix_absorption_r", "mix_absorption_g", "mix_absorption_b"],
+            ),
+        ] {
+            let present = channels
+                .iter()
+                .filter(|c| columns.contains_key(*c))
+                .count();
+            if present == 0 || written.contains(attr_name) {
+                continue;
+            }
+            if present != 3 {
+                return Err(ShimError::value(format!(
+                    "incomplete scalar channels for '{attr_name}'"
+                )));
+            }
+            let (r, g, b) = (
+                columns[channels[0]],
+                columns[channels[1]],
+                columns[channels[2]],
+            );
+            if r.len() != g.len() || r.len() != b.len() {
+                return Err(ShimError::value(format!(
+                    "mismatched scalar channel lengths for '{attr_name}'"
+                )));
+            }
+            let mut rgb = Vec::with_capacity(r.len() * 3);
+            for i in 0..r.len() {
+                rgb.extend_from_slice(&[r[i], g[i], b[i]]);
+            }
+            written.insert(attr_name);
+            set_point_attr(
+                engine,
+                target,
+                attr_name,
+                MeshAttributeType::FloatVector,
+                &rgb,
+            )?;
+        }
+    }
+    if foam {
+        for (source, alias) in [("foam_density", "foam"), ("foam_edge", "edge_foam")] {
+            if columns.contains_key(alias) || written.contains(alias) {
+                continue;
+            }
+            if let Some(&values) = columns.get(source) {
+                written.insert(alias);
+                set_point_attr(engine, target, alias, MeshAttributeType::Float, values)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1262,7 +1538,7 @@ fn bind_restores_checkpoint_when_later_track_fails() {
 }
 
 #[test]
-fn external_vdb_volume_uses_vo_code_and_refuses_with_cache_reason() {
+fn external_vdb_volume_uses_vo_code_and_preflights_vdb_track() {
     use ba_blend::{Blend, Block};
     let mut engine = NativeEngine::from_bytes(
         &ba_core::dom::ResetSpec {
@@ -1319,5 +1595,5 @@ fn external_vdb_volume_uses_vo_code_and_refuses_with_cache_reason() {
     assert_eq!(found[0].layer, Layer::Vdb);
     assert_eq!(found[0].name, "Smoke");
     let err = Bundle::preflight(&patched, &[1]).unwrap_err();
-    assert_eq!(err.reason, CACHE, "expected CACHE, got {err:?}");
+    assert_eq!(err.reason, MISSING_DATA, "expected MISSING_DATA, got {err:?}");
 }

@@ -244,7 +244,8 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_default();
-    if effective == "BLENDER_WORKBENCH" {
+    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
+    if effective == "BLENDER_WORKBENCH" && !daemon_gpu_free {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
         }
@@ -258,7 +259,7 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
         }
         return super::gpu::acquire();
     }
-    if effective == "CYCLES" || effective == "BLENDER_EEVEE" || effective.is_empty() {
+    if effective == "CYCLES" || effective.is_empty() || (effective == "BLENDER_EEVEE" && !daemon_gpu_free) {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
         }
@@ -1353,10 +1354,14 @@ fn native_render_one(
     if let Some(cp) = frame_cp {
         let _ = eng.restore(&cp);
     }
-    match (outcome, crop_rect) {
+    let mut outcome = match (outcome, crop_rect) {
         (Ok(out), Some(rect)) => crop_render_output(out, rect),
         (other, _) => other,
+    };
+    if let Ok(out) = &mut outcome {
+        bloom::process(out);
     }
+    outcome
 }
 
 fn crop_render_output(
@@ -2738,7 +2743,8 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     // explicit engine/preset requests on the normal device admission path.
     let canonical_req = requested
         .map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw));
-    let fallback = canonical_req == Some("BLENDER_EEVEE")
+    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
+    let fallback = (!daemon_gpu_free && canonical_req == Some("BLENDER_EEVEE"))
         || (canonical_req.is_none()
             && rna_str(eng, "scene.render.engine").as_deref() == Some("BLENDER_EEVEE"));
     let engine = if fallback {
@@ -5003,12 +5009,14 @@ fn encode_mp4(
     audio: Option<&Path>,
     video: &Path,
 ) -> Result<(), CommandError> {
-    if audio.is_some() {
+    if let Some(audio_path) = audio
+        && !audio_path.is_file()
+    {
         return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "encode_mp4 with an external audio file is not yet wired on the native engine",
+            ErrorCode::NotFound,
+            format!("Audio file not found: {}", audio_path.display()),
         )
-        .with_hint("Omit audio or mux the audio track afterward with `ba edit`."));
+        .with_hint("Pass an existing audio file path."));
     }
     ensure_parent(video)?;
     let movie_err = |e: anyhow::Error| {
@@ -5052,8 +5060,13 @@ fn encode_mp4(
         segments.push(packets);
     }
     let samples = video_rate.sample(frames.len() as i64).map_err(movie_err)?;
-    let silence = vec![0.0f32; (samples.max(1) as usize) * 2];
-    let audio_packets = ba_edit::codec::audio(&silence).map_err(movie_err)?;
+    let target_len = (samples.max(1) as usize) * 2;
+    let mut pcm = match audio {
+        Some(audio_path) => ba_edit::decode_audio_48k_stereo(audio_path).map_err(movie_err)?,
+        None => Vec::new(),
+    };
+    pcm.resize(target_len, 0.0);
+    let audio_packets = ba_edit::codec::audio(&pcm).map_err(movie_err)?;
     let abs_video = std::path::absolute(video).map_err(|e| movie_err(e.into()))?;
     ba_edit::codec::mux(&abs_video, spec, &segments, &audio_packets, samples)
         .map_err(movie_err)?;

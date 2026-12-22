@@ -636,6 +636,8 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     e.floats(key, "col", &[1.0, 1.0, 1.0, 1.0])?;
     e.floats(key, "empty_drawsize", &[1.0])?;
     e.int(key, "empty_drawtype", 1)?;
+    int_if(e, key, "Object", "dt", 5)?;
+    int_if(e, key, "Object", "duplicator_visibility_flag", 3)?;
     e.int(key, "trackflag", 1)?;
     e.int(key, "upflag", 2)?;
     e.int(key, "lay", 1)?;
@@ -799,7 +801,12 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             floats_if(e, key, "World", "sun_shadow_maximum_resolution", &[0.001])?;
             floats_if(e, key, "World", "sun_shadow_filter_radius", &[1.0])?;
         }
-        Kind::Text => {}
+        Kind::Text | Kind::Font => {}
+        Kind::Volume => {
+            int_if(e, key, "Volume", "frame_start", 1)?;
+            int_if(e, key, "Volume", "frame_duration", 1)?;
+            floats_if(e, key, "Volume", "velocity_scale", &[1.0])?;
+        }
         Kind::Library => {
             e.string(key, "name", name)?;
         }
@@ -849,6 +856,9 @@ fn creatable(kind: Kind) -> bool {
             | Kind::Image
             | Kind::World
             | Kind::Text
+            | Kind::Font
+            | Kind::Volume
+            | Kind::Curves
             | Kind::Library
     )
 }
@@ -866,6 +876,8 @@ fn object_type_for_ty(ty: &str) -> Option<i64> {
         "LightProbe" => Some(13),
         "Lattice" => Some(22),
         "bArmature" => Some(25),
+        "Curves" => Some(27),
+        "Volume" => Some(29),
         _ => None,
     }
 }
@@ -895,7 +907,6 @@ impl NativeEngine {
         self.writable(scene)?;
         self.writable(master)?;
         let (object_type, data_old) = if let Some(data) = data {
-            self.writable(data)?;
             let value = self.value(data)?;
             let ty = value.ty();
             let object_type = object_type_for_ty(ty)
@@ -934,7 +945,6 @@ impl NativeEngine {
     pub fn link_object(&mut self, collection: Handle, object: Handle) -> Result<()> {
         let collection = collection_target(self, collection)?;
         self.writable(collection)?;
-        self.writable(object)?;
         let object_old = object_target(self, object)?;
         let collection_key = collection.key;
         self.edit(move |e: &mut Edit<'_>| -> Result<()> {
@@ -966,7 +976,6 @@ impl NativeEngine {
     pub fn unlink_object(&mut self, collection: Handle, object: Handle) -> Result<()> {
         let collection = collection_target(self, collection)?;
         self.writable(collection)?;
-        self.writable(object)?;
         let object_old = object_target(self, object)?;
         let collection_key = collection.key;
         self.edit(move |e: &mut Edit<'_>| -> Result<()> {
@@ -998,7 +1007,6 @@ impl NativeEngine {
         let parent = collection_target(self, parent)?;
         let child = collection_target(self, child)?;
         self.writable(parent)?;
-        self.writable(child)?;
         if child.key.owner != child.key.old {
             return Err(ShimError::unsupported(
                 "cannot link an embedded collection as a child",
@@ -1053,7 +1061,6 @@ impl NativeEngine {
         let parent = collection_target(self, parent)?;
         let child = collection_target(self, child)?;
         self.writable(parent)?;
-        self.writable(child)?;
         if child.key.owner != child.key.old {
             return Err(ShimError::unsupported(
                 "cannot unlink an embedded collection as a child",
@@ -1140,6 +1147,8 @@ impl NativeEngine {
                 | Kind::Image
                 | Kind::World
                 | Kind::Text
+                | Kind::Font
+                | Kind::Volume
                 | Kind::Library
         );
         if !supported {

@@ -15,7 +15,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
@@ -214,7 +214,7 @@ fn run_stock() -> Value {
 }
 
 fn run_ba() -> Value {
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-handles-depsgraph");
@@ -228,7 +228,7 @@ fn run_ba() -> Value {
         .dispatch(
             "script.run",
             &json!({"code": code}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
@@ -239,6 +239,7 @@ fn run_ba() -> Value {
 
 #[test]
 fn handles_across_depsgraph_calls_match_stock_and_freed_evaluated_data_says_what_freed_it() {
+    if crate::support::stock_blender().is_none() { return; }
     if !crate::support::in_fresh_process() {
         return;
     }

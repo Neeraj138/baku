@@ -7,11 +7,11 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 struct Harness<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -19,7 +19,7 @@ struct Harness<'a> {
 }
 
 impl<'a> Harness<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -921,17 +921,7 @@ fn rs06_bmesh_selection_in_one_pipeline() {
 /// (BA_STOCK_BLENDER, default ~/opt/blender/blender).
 #[test]
 fn rs06_bmesh_selection_matches_stock() {
-    let stock_bin = std::env::var_os("BA_STOCK_BLENDER")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                .join("opt/blender/blender")
-        });
-    assert!(
-        stock_bin.is_file(),
-        "stock Blender not found at {}",
-        stock_bin.display()
-    );
+    let Some(stock_bin) = crate::support::stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_rs06_stock_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

@@ -10,9 +10,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const MAX_IMAGE_SIDE: u32 = 16_384;
-const MAX_IMAGE_PIXELS: u64 = 16_777_216;
-const MAX_IMAGE_ALLOC: u64 = 512 << 20;
+const MAX_IMAGE_SIDE: u32 = 32_768;
+const MAX_IMAGE_PIXELS: u64 = 268_435_456;
+const MAX_IMAGE_ALLOC: u64 = 2 << 30;
 const MAX_TEXT_LINES: usize = 1_000_000;
 
 /// Decoded RGBA pixels in Blender order: four f32 channels per pixel, bottom
@@ -112,6 +112,11 @@ pub fn decode_image_pixels(bytes: &[u8]) -> Result<ImagePixels> {
             | image::ImageFormat::Jpeg
             | image::ImageFormat::WebP
             | image::ImageFormat::OpenExr
+            | image::ImageFormat::Pnm
+            | image::ImageFormat::Tiff
+            | image::ImageFormat::Hdr
+            | image::ImageFormat::Bmp
+            | image::ImageFormat::Tga
     ) {
         return Err(ShimError::unsupported(format!(
             "unsupported image format {format:?}"
@@ -608,6 +613,139 @@ impl NativeEngine {
         })
     }
 
+    pub fn font_filepath(&self, font: Handle) -> Result<String> {
+        let value = self.value(font)?;
+        if value.ty() != "VFont" {
+            return Err(ShimError::invalid(format!(
+                "'{}' is {}, not VFont",
+                value.id_name(),
+                value.ty()
+            )));
+        }
+        read_path(value, self.document(), "VFont")
+    }
+
+    pub fn set_font_filepath(&mut self, font: Handle, path: &str) -> Result<()> {
+        let value = self.value(font)?;
+        if value.ty() != "VFont" {
+            return Err(ShimError::invalid(format!(
+                "'{}' is {}, not VFont",
+                value.id_name(),
+                value.ty()
+            )));
+        }
+        self.writable(font)?;
+        let key = font.key;
+        let path = path.to_string();
+        self.edit(move |e| write_path_in_edit(e, key, key.old, "VFont", &path))
+    }
+
+    pub fn volume_filepath(&self, volume: Handle) -> Result<String> {
+        let value = self.value(volume)?;
+        if value.ty() != "Volume" {
+            return Err(ShimError::invalid(format!(
+                "'{}' is {}, not Volume",
+                value.id_name(),
+                value.ty()
+            )));
+        }
+        read_path(value, self.document(), "Volume")
+    }
+
+    pub fn set_volume_filepath(&mut self, volume: Handle, path: &str) -> Result<()> {
+        let value = self.value(volume)?;
+        if value.ty() != "Volume" {
+            return Err(ShimError::invalid(format!(
+                "'{}' is {}, not Volume",
+                value.id_name(),
+                value.ty()
+            )));
+        }
+        self.writable(volume)?;
+        let key = volume.key;
+        let path = path.to_string();
+        self.edit(move |e| write_path_in_edit(e, key, key.old, "Volume", &path))
+    }
+
+    pub fn set_image_external_meta(
+        &mut self,
+        image: Handle,
+        path: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let value = self.value(image)?;
+        if value.ty() != "Image" {
+            return Err(ShimError::invalid(format!(
+                "'{}' is {}, not Image",
+                value.id_name(),
+                value.ty()
+            )));
+        }
+        self.writable(image)?;
+        let key = image.key;
+        let path = path.to_string();
+        self.edit(move |e| {
+            write_path_in_edit(e, key, key.old, "Image", &path)?;
+            if has_field(e.file, "Image", "source") {
+                e.int(key, "source", 1)?;
+            }
+            if has_field(e.file, "Image", "gen_x") {
+                e.int(key, "gen_x", i64::from(width))?;
+            }
+            if has_field(e.file, "Image", "gen_y") {
+                e.int(key, "gen_y", i64::from(height))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_image_generated_meta(
+        &mut self,
+        image: Handle,
+        width: u32,
+        height: u32,
+        color: [f32; 4],
+        float_buffer: bool,
+        alpha: bool,
+    ) -> Result<()> {
+        let value = self.value(image)?;
+        if value.ty() != "Image" {
+            return Err(ShimError::invalid(format!(
+                "'{}' is {}, not Image",
+                value.id_name(),
+                value.ty()
+            )));
+        }
+        self.writable(image)?;
+        let key = image.key;
+        let gen_flag = i64::from(float_buffer);
+        let gen_depth = match (float_buffer, alpha) {
+            (true, true) => 128,
+            (true, false) => 96,
+            (false, true) => 32,
+            (false, false) => 24,
+        };
+        self.edit(move |e| {
+            if has_field(e.file, "Image", "gen_x") {
+                e.int(key, "gen_x", i64::from(width))?;
+            }
+            if has_field(e.file, "Image", "gen_y") {
+                e.int(key, "gen_y", i64::from(height))?;
+            }
+            if has_field(e.file, "Image", "gen_flag") {
+                e.int(key, "gen_flag", gen_flag)?;
+            }
+            if has_field(e.file, "Image", "gen_depth") {
+                e.int(key, "gen_depth", gen_depth)?;
+            }
+            if has_field(e.file, "Image", "gen_color") {
+                e.floats(key, "gen_color", &color)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn image_filepath(&self, image: Handle) -> Result<String> {
         let value = self.value(image)?;
         if value.ty() != "Image" {
@@ -692,6 +830,24 @@ impl NativeEngine {
             .0;
         let path = value.string(path_field).to_owned();
         self.writable(image)?;
+        let key = image.key;
+        let bytes = bytes.to_vec();
+        self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path))
+    }
+
+    pub fn set_image_packed_bytes_for_export(&mut self, image: Handle, bytes: &[u8]) -> Result<()> {
+        let value = self.value(image)?;
+        if value.ty() != "Image" {
+            return Err(ShimError::invalid(format!(
+                "'{}' is {}, not Image",
+                value.id_name(),
+                value.ty()
+            )));
+        }
+        let path_field = field_info(self.document(), "Image", &["filepath", "name"])
+            .ok_or_else(|| ShimError::unsupported("Image has no filepath field"))?
+            .0;
+        let path = value.string(path_field).to_owned();
         let key = image.key;
         let bytes = bytes.to_vec();
         self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path))

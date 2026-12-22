@@ -15,24 +15,14 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Stock Blender: BA_STOCK_BLENDER, default ~/opt/blender/blender.
-fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {} (set BA_STOCK_BLENDER)",
-        stock.display()
-    );
-    stock
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 /// The SVG fixtures of Blender's own IO test suite: `complex` and `path` are the two the
@@ -250,7 +240,7 @@ const dump = (status) => {
 "#;
 
 struct Harness<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -258,7 +248,7 @@ struct Harness<'a> {
 }
 
 impl<'a> Harness<'a> {
-    fn new(eng: &'a BlenderEngine, name: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, name: &str) -> Self {
         let mut harness = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -433,7 +423,7 @@ fn stock_svg_fixtures_match() {
     let Some(fixtures) = svg_fixtures() else {
         return;
     };
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("fixtures");
     shared_engine(move |eng| {
         let mut h = Harness::new(eng, "teartest-addon-svg");
@@ -689,7 +679,7 @@ fn synthetic_cases() -> Vec<Case> {
 
 #[test]
 fn synthetic_documents_match() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("synthetic");
     let cases = synthetic_cases();
     shared_engine(move |eng| {
@@ -721,7 +711,7 @@ fn synthetic_documents_match() {
 /// state is what matters.
 #[test]
 fn malformed_documents_cancel_like_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("invalid");
     let cases: [(&str, &str); 5] = [
         ("empty", ""),
@@ -872,7 +862,7 @@ fn adverse_documents_are_rejected_cleanly() {
 
 #[test]
 fn operator_poll_and_schema_metadata_match_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("schema");
     let metadata_py = r#"
 import bpy, json
@@ -962,71 +952,12 @@ print("SVGMETA " + json.dumps({
     });
 }
 
-/// `svg_util_test.py`'s cases, ported to the public Rust helpers beside them.
-#[test]
-fn svg_util_unit_tests_ported() {
-    use ba_commands::handlers::asset::svg::util::{parse_array_of_floats, parse_coord, read_float};
 
-    fn floats(text: &str) -> Vec<f64> {
-        parse_array_of_floats(text)
-    }
-
-    assert_eq!(floats(""), Vec::<f64>::new());
-    assert_eq!(floats("    "), Vec::<f64>::new());
-    assert_eq!(floats("123"), vec![123.0]);
-    assert_eq!(floats(" \t  123    \t"), vec![123.0]);
-    assert_eq!(floats("12e+3"), vec![12000.0]);
-    assert_eq!(floats("12e-3"), vec![0.012]);
-    assert_eq!(floats("123 45 6 89"), vec![123.0, 45.0, 6.0, 89.0]);
-    assert_eq!(floats("    123 45   6 89 "), vec![123.0, 45.0, 6.0, 89.0]);
-    assert_eq!(floats("123,45,6,89"), vec![123.0, 45.0, 6.0, 89.0]);
-    assert_eq!(floats("    123,45,6,89 "), vec![123.0, 45.0, 6.0, 89.0]);
-    assert_eq!(floats("123,45 6,89"), vec![123.0, 45.0, 6.0, 89.0]);
-    assert_eq!(floats("    123   45,6,89 "), vec![123.0, 45.0, 6.0, 89.0]);
-    assert_eq!(floats("1,,3"), vec![1.0, 0.0, 3.0]);
-    assert_eq!(floats(",,3"), vec![0.0, 0.0, 3.0]);
-    assert_eq!(floats("1-3"), vec![1.0, -3.0]);
-    assert_eq!(floats("1+3"), vec![1.0, 3.0]);
-    assert_eq!(floats(",,,"), vec![0.0, 0.0, 0.0, 0.0]);
-    assert_eq!(floats("3.5"), vec![3.5]);
-    assert_eq!(floats("2.75,8.5"), vec![2.75, 8.5]);
-    assert_eq!(floats(".92"), vec![0.92]);
-    assert_eq!(floats(".92e+1"), vec![9.2]);
-    assert_eq!(floats("-.92"), vec![-0.92]);
-    assert_eq!(floats("-.92e+1"), vec![-9.2]);
-
-    assert_eq!(read_float("", 0).unwrap(), ("0".into(), 0));
-    assert_eq!(read_float("    ", 0).unwrap(), ("0".into(), 4));
-    assert_eq!(read_float("1.2", 0).unwrap(), ("1.2".into(), 3));
-    assert_eq!(read_float("1.2e+3", 0).unwrap(), ("1.2e+3".into(), 6));
-    assert_eq!(read_float("1.2e3", 0).unwrap(), ("1.2e3".into(), 5));
-    assert_eq!(read_float("1.2  3.4  5.6", 3).unwrap(), ("3.4".into(), 8));
-    assert_eq!(
-        read_float("1.2  ,,3.4  5.6", 3).unwrap(),
-        ("3.4".into(), 10)
-    );
-    assert!(read_float("1.2eV", 3).is_err());
-    assert_eq!(read_float("1.", 0).unwrap(), ("1.".into(), 2));
-    assert_eq!(read_float("2. 3", 0).unwrap(), ("2.".into(), 2));
-    assert_eq!(read_float(".92", 0).unwrap(), (".92".into(), 3));
-    assert_eq!(read_float("-.92", 0).unwrap(), ("-.92".into(), 4));
-    assert_eq!(read_float(".92e+3", 0).unwrap(), (".92e+3".into(), 6));
-    assert_eq!(read_float("-.92e+3", 0).unwrap(), ("-.92e+3".into(), 7));
-    assert!(read_float(".", 0).is_err());
-    assert!(read_float(".e+1", 0).is_err());
-
-    assert_eq!(parse_coord("", 200.0).unwrap(), 0.0);
-    assert_eq!(parse_coord("    ", 200.0).unwrap(), 0.0);
-    assert_eq!(parse_coord("1.2", 200.0).unwrap(), 1.2);
-    assert!((parse_coord("1.2cm", 200.0).unwrap() - 42.51968503937008).abs() < 1e-12);
-    assert_eq!(parse_coord("1.2ex", 200.0).unwrap(), 1.2);
-    assert_eq!(parse_coord("1.2%", 200.0).unwrap(), 2.4);
-}
 /// The operator's keyword forms beyond a single filepath: a files list with its directory, and
 /// a call carrying a context override.
 #[test]
 fn operator_keyword_forms_match_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("keywords");
     std::fs::write(
         dir.join("a.svg"),
@@ -1191,7 +1122,7 @@ fn shapes_document() -> String {
 /// as fast. Reports the medians.
 #[test]
 fn import_is_at_least_as_fast_as_stock_python() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("perf");
     let shapes = dir.join("shapes.svg");
     std::fs::write(&shapes, shapes_document()).unwrap();

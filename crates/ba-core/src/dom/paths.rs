@@ -50,8 +50,8 @@ const DATA_COLLECTIONS: &[(&str, &str, Option<Kind>)] = &[
     ("particles", "PS", None),
     ("lightprobes", "LP", None),
     ("grease_pencils", "GP", None),
-    ("volumes", "VS", None),
-    ("fonts", "VF", None),
+    ("volumes", "VO", Some(Kind::Volume)),
+    ("fonts", "VF", Some(Kind::Font)),
     ("libraries", "LI", Some(Kind::Library)),
 ];
 
@@ -305,6 +305,10 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
     match (ty, key) {
         ("Scene", "collection") => push_candidate(&mut out, "master_collection"),
         ("Scene", "node_tree") => push_candidate(&mut out, "nodetree"),
+        ("Scene", "tool_settings") => push_candidate(&mut out, "toolsettings"),
+        ("Object", "soft_body") => push_candidate(&mut out, "soft"),
+        ("Key", "reference_key") => push_candidate(&mut out, "refkey"),
+        ("Key", "user") => push_candidate(&mut out, "from"),
         ("Material", "node_tree") => push_candidate(&mut out, "nodetree"),
         ("Lamp", "node_tree") => push_candidate(&mut out, "nodetree"),
         ("World", "node_tree") => push_candidate(&mut out, "nodetree"),
@@ -352,15 +356,16 @@ fn pointer_field_name(v: Value<'_>, key: &str) -> Option<String> {
     if v.ty() == "bNodeSocket" && key == "default_value" {
         return None;
     }
-    if v.ty() == "bConstraint" && key == "target" {
+    if v.ty() == "bConstraint" && matches!(key, "target" | "pole_target") {
+        let data_field = if key == "pole_target" { "poletar" } else { "tar" };
         let data_old = v.ptr("data");
         if data_old != 0
             && let Some(data) = v.get(data_old)
             && data
-                .field("tar")
+                .field(data_field)
                 .is_some_and(|field| field.ty() == "Object")
         {
-            return Some("target".to_owned());
+            return Some(key.to_owned());
         }
         return None;
     }
@@ -458,11 +463,19 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
         },
         _ if ty == "bConstraint" => match key {
             "space_object" => kinds(OBJECT_KINDS),
-            "target" => kinds(OBJECT_KINDS),
+            "target" | "pole_target" => kinds(OBJECT_KINDS),
             _ => None,
         },
         "LightLinking" => match key {
             "receiver_collection" | "blocker_collection" => kinds(COLLECTION_KINDS),
+            _ => None,
+        },
+        "TimeMarker" => match key {
+            "camera" => kinds(OBJECT_KINDS),
+            _ => None,
+        },
+        "SoftBody" => match key {
+            "collision_collection" | "collision_group" => kinds(COLLECTION_KINDS),
             _ => None,
         },
         _ => None,
@@ -576,6 +589,8 @@ fn kind_from_code(code: &str) -> Option<Kind> {
         Kind::Image,
         Kind::World,
         Kind::Text,
+        Kind::Font,
+        Kind::Volume,
         Kind::Library,
     ];
     kinds.into_iter().find(|kind| kind.code() == code)
@@ -832,16 +847,17 @@ impl NativeEngine {
     /// Follow a pointer property from a handle; a null pointer is None.
     pub fn ptr(&self, h: Handle, key: &str) -> Result<Option<Handle>> {
         let value = self.value(h)?;
-        if value.ty() == "bConstraint" && key == "target" {
+        if value.ty() == "bConstraint" && matches!(key, "target" | "pole_target") {
+            let data_field = if key == "pole_target" { "poletar" } else { "tar" };
             let data_old = value.ptr("data");
             if data_old == 0 {
                 return Ok(None);
             }
             let data = self.value(self.handle(Key::data(h.owner(), data_old))?)?;
-            if data.field("tar").is_none() {
+            if data.field(data_field).is_none() {
                 return Ok(None);
             }
-            let address = data.ptr("tar");
+            let address = data.ptr(data_field);
             if address == 0 {
                 return Ok(None);
             }
@@ -914,12 +930,13 @@ impl NativeEngine {
         let direct_collection = value_ty == "Object"
             && matches!(key, "receiver_collection" | "blocker_collection")
             && self.value(h)?.field(key).is_none();
-        let constraint_data = if value_ty == "bConstraint" && key == "target" {
+        let constraint_data = if value_ty == "bConstraint" && matches!(key, "target" | "pole_target") {
             let data_old = self.value(h)?.ptr("data");
             if data_old == 0 {
                 return Err(ShimError::missing("constraint has no typed data"));
             }
-            Some(Key::data(h.owner(), data_old))
+            let data_field = if key == "pole_target" { "poletar" } else { "tar" };
+            Some((Key::data(h.owner(), data_old), data_field))
         } else {
             None
         };
@@ -933,8 +950,8 @@ impl NativeEngine {
         };
         let key_owner = h.key;
         let address = target.map_or(0, Handle::old);
-        if let Some(data_key) = constraint_data {
-            return self.edit(move |e| e.ptr(data_key, "tar", address));
+        if let Some((data_key, data_field)) = constraint_data {
+            return self.edit(move |e| e.ptr(data_key, data_field, address));
         }
         if direct_collection {
             let owner = h.owner();
@@ -1725,18 +1742,35 @@ impl NativeEngine {
                 Some(self.paths_list_handles(h, "markers")?)
             }
             ("Collection" | "Group", "objects") => Some(self.paths_collection_objects(h)?),
+            ("Collection" | "Group", "all_objects") => {
+                Some(self.paths_collection_tree_objects(self.value(h)?)?)
+            }
             ("Collection" | "Group", "children") => Some(self.paths_collection_children(h)?),
             ("Object", "modifiers") => Some(self.paths_list_handles(h, "modifiers")?),
             ("Object" | "bPoseChannel", "constraints") => {
                 Some(self.paths_list_handles(h, "constraints")?)
             }
-            ("Object", "vertex_groups") => Some(self.paths_list_handles(h, "defbase")?),
+            ("Object", "vertex_groups") => {
+                let defbase = self.paths_list_handles(h, "defbase")?;
+                if !defbase.is_empty() {
+                    Some(defbase)
+                } else if let Some(data) = self
+                    .value(h)?
+                    .follow("data")
+                    .filter(|d| d.ty() == "Mesh" && d.field("vertex_group_names").is_some())
+                {
+                    let mesh_h = self.handle(Key::id(data.old()))?;
+                    Some(self.paths_list_handles(mesh_h, "vertex_group_names")?)
+                } else {
+                    Some(defbase)
+                }
+            }
             ("Object", "particles_systems" | "particlesystem") => {
                 Some(self.paths_list_handles(h, "particlesystem")?)
             }
             ("Object", "hooks") => Some(self.paths_list_handles(h, "hooks")?),
             ("Object", "children") => Some(self.paths_object_children(h)?),
-            ("Object", "material_slots") | ("Mesh", "materials") => {
+            ("Object", "material_slots") | ("Mesh" | "Curves" | "Volume", "materials") => {
                 Some(self.paths_material_slot_handles(h)?)
             }
             ("Mesh", "vertex_group_names") => {
@@ -1774,8 +1808,9 @@ impl NativeEngine {
             ("NlaStrip", "fcurves") => Some(self.paths_list_handles(h, "fcurves")?),
             ("NlaStrip", "modifiers") => Some(self.paths_list_handles(h, "modifiers")?),
             ("NlaStrip", "strips") => Some(self.paths_list_handles(h, "strips")?),
+            ("bPose", "bones" | "chanbase") => Some(self.paths_list_handles(h, "chanbase")?),
             ("bArmature", "bonebase") => Some(self.paths_list_handles(h, "bonebase")?),
-            ("bArmature", "bones") => Some(self.paths_all_bones(h)?),
+            ("bArmature", "bones" | "edit_bones") => Some(self.paths_all_bones(h)?),
             ("Bone", "childbase" | "children") => Some(self.paths_list_handles(h, "childbase")?),
             ("Key", "key_blocks" | "block") => Some(self.paths_list_handles(h, "block")?),
             _ => None,
@@ -1843,10 +1878,14 @@ impl NativeEngine {
         let Some(master_value) = value.get(master) else {
             return Ok(Vec::new());
         };
+        self.paths_collection_tree_objects(master_value)
+    }
+
+    fn paths_collection_tree_objects(&self, root: Value<'_>) -> Result<Vec<Handle>> {
         let mut seen_collections = HashSet::new();
         let mut seen_objects = HashSet::new();
         let mut out = Vec::new();
-        let mut stack = vec![master_value];
+        let mut stack = vec![root];
         while let Some(collection) = stack.pop() {
             let collection_old = collection.old();
             if !seen_collections.insert(collection_old) || seen_collections.len() > MAX_ITEMS {

@@ -5,11 +5,11 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -17,7 +17,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -1669,12 +1669,7 @@ fn sparse_graph_matches_fresh_full_evaluation() {
         std::fs::create_dir_all(&dir).unwrap();
         let setup = dir.join("setup.py");
         std::fs::write(&setup, include_str!("fixtures/depsgraph.py")).unwrap();
-        let stock = std::env::var_os("BA_STOCK_BLENDER")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-                    .join("opt/blender/blender")
-            });
+        let Some(stock) = crate::support::stock_blender() else { return; };
         let output = std::process::Command::new(stock)
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("DYLD_LIBRARY_PATH")

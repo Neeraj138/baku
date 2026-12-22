@@ -9,18 +9,26 @@
 
 use ba_commands::{
     CommandContext, HandlerRegistry, SessionState,
-    handlers::{asset, script},
+    handlers::script,
 };
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+fn asset_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, ba_protocol::CommandError> {
+    HandlerRegistry::shared().handler("asset.export").unwrap()(ctx, params)
+}
+
+fn asset_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, ba_protocol::CommandError> {
+    HandlerRegistry::shared().handler("asset.import").unwrap()(ctx, params)
+}
+
 fn make_ctx<'a>(
-    engine: &'a BlenderEngine,
+    engine: &'a mut NativeEngine,
     state: &'a mut SessionState,
     cfg: &'a mut BaConfig,
     specs: &'a SpecRegistry,
@@ -37,31 +45,8 @@ fn make_ctx<'a>(
 
 /// The pinned stock Blender 5.3 oracle: \`BA_STOCK_BLENDER\`, default \`~/opt/blender/blender\`.
 /// The version is checked, not assumed: a different Blender would change the add-on's defaults.
-fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender 5.3 not found at {} (set BA_STOCK_BLENDER)",
-        stock.display()
-    );
-    let version = Command::new(&stock)
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("DYLD_LIBRARY_PATH")
-        .env_remove("BAKU_LIB_DIR")
-        .arg("--version")
-        .output()
-        .expect("run stock Blender --version");
-    let text = String::from_utf8_lossy(&version.stdout);
-    assert!(
-        version.status.success() && text.contains("Blender 5.3"),
-        "stock Blender at {} is not the pinned 5.3 oracle: {text}",
-        stock.display()
-    );
-    stock
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 /// Run stock Blender 5.3 in its own clean process: no candidate library on any loader path, no
@@ -74,7 +59,6 @@ fn stock_python(stock: &Path, blend: Option<&Path>, py: &str) -> String {
         "DYLD_LIBRARY_PATH",
         "DYLD_FALLBACK_LIBRARY_PATH",
         "DYLD_INSERT_LIBRARIES",
-        "BAKU_LIB_DIR",
         "BLENDER_SYSTEM_RESOURCES",
         "BLENDER_SYSTEM_SCRIPTS",
         "BLENDER_SYSTEM_DATAFILES",
@@ -119,7 +103,7 @@ fn stock_export_gltf(stock: &Path, blend: &Path, output: &Path, options: &Value)
     );
 }
 
-fn save_blend(engine: &BlenderEngine, path: &Path) {
+fn save_blend(engine: &mut NativeEngine, path: &Path) {
     engine
         .file_save(path, false, false)
         .unwrap_or_else(|e| panic!("save {}: {}", path.display(), e.message));
@@ -179,7 +163,7 @@ fn write_document(dir: &Path, name: &str, mut doc: Value, bin: Vec<u8>) -> PathB
 
 /// Import a document through the public entry point.
 fn import(ctx: &mut CommandContext<'_>, path: &Path) -> Result<Value, ba_protocol::CommandError> {
-    asset::handle_import(ctx, &json!({"path": path}))
+    asset_import(ctx, &json!({"path": path}))
 }
 
 fn script_json(ctx: &mut CommandContext<'_>, code: &str) -> Value {
@@ -192,7 +176,7 @@ fn script_json(ctx: &mut CommandContext<'_>, code: &str) -> Value {
 #[test]
 fn gltf_scenes() {
     shared_engine(|engine| {
-        let stock = stock_blender();
+        let Some(stock) = stock_blender() else { return; };
         let specs = SpecRegistry::load_all();
         let names = HandlerRegistry::new().names();
         let mut state = SessionState::new("test-gltf");
@@ -261,7 +245,7 @@ fn gltf_scenes() {
                         } else {
                             let start = Instant::now();
                             let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
-                            let result = asset::handle_export(&mut ctx, &params)
+                            let result = asset_export(&mut ctx, &params)
                                 .unwrap_or_else(|e| panic!("{name} native: {e:?}"));
                             native.push(start.elapsed().as_secs_f64() * 1000.);
                             assert!(
@@ -314,7 +298,7 @@ fn gltf_scenes() {
                 ] {
                     let compressed = dir.join(format!("{name}.{mode}.{ext}"));
                     let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
-                    asset::handle_export(
+                    asset_export(
                         &mut ctx,
                         &json!({"path":compressed,"gltf_compression":mode,"apply_modifiers":apply}),
                     )
@@ -408,7 +392,7 @@ fn gltf_scenes() {
                         "{result}"
                     );
                     let out = dir.join(format!("{name}.{codec}.{ext}.roundtrip.glb"));
-                    asset::handle_export(&mut ctx, &json!({"path":out,"apply_modifiers":false}))
+                    asset_export(&mut ctx, &json!({"path":out,"apply_modifiers":false}))
                         .unwrap();
                     let value = gltf_json(&out);
                     assert!(
@@ -1181,7 +1165,7 @@ return {
 #[test]
 fn khr_materials_variants_stock_reopen() {
     shared_engine(|engine| {
-        let stock = stock_blender();
+        let Some(stock) = stock_blender() else { return; };
         let specs = SpecRegistry::load_all();
         let names = HandlerRegistry::new().names();
         let mut state = SessionState::new("test-gltf-variants");
