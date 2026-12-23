@@ -36,7 +36,8 @@ static PRELUDE: LazyLock<String> = LazyLock::new(|| {
         include_str!("shape/api.js"),
         include_str!("api.js"),
         "})(); const __builtin = {bpy,mathutils,shape,bulk};",
-    ].join("\n")
+    ]
+    .join("\n")
 });
 const START: &str = "\nconst __value = await (async () => {\n";
 const END: &str = "\n})(); __flush(); return __value;";
