@@ -13,6 +13,8 @@ mod geometry;
 mod groups;
 mod image;
 pub use image::texture;
+pub use geometry::smooth_by_angle;
+pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
 mod modifiers;
 mod operations;
 mod ramp;

@@ -6,7 +6,9 @@ pub mod anim_studio;
 #[cfg(feature = "script")]
 pub(crate) mod asset_operators;
 pub mod assets;
+pub mod blood;
 pub mod config;
+pub mod ext_v2;
 pub mod gpu;
 pub mod jobs;
 pub mod macros;
@@ -33,6 +35,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     }
     assets::register(reg);
     anim_studio::register(reg);
+    ext_v2::register(reg);
     physics::register(reg);
     script::register(reg);
     jobs::register(reg);
