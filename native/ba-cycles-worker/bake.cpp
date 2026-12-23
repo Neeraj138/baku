@@ -9,7 +9,9 @@
 #include "scene/pass.h"
 #include "session/output_driver.h"
 #include "session/session.h"
+#include <array>
 #include <bit>
+#include <cstring>
 
 namespace ba
 {
@@ -20,6 +22,8 @@ struct Atlas : OutputDriver {
   int width, height;
   std::vector<float> primitive, differential, pixels;
   std::vector<uint8_t> covered;
+  // One vertex per texel in a corner bake, else empty.
+  std::vector<float> seed;
   bool read = false, written = false;
   Atlas(int w, int h)
       : width(w), height(h), primitive(3 * size_t(w) * h, std::bit_cast<float>(-1)),
@@ -30,13 +34,40 @@ struct Atlas : OutputDriver {
   {
     read = tile.size == tile.full_size && tile.size.x == width && tile.size.y == height &&
            tile.set_pass_pixels("BakePrimitive", 3, primitive.data()) &&
-           tile.set_pass_pixels("BakeDifferential", 4, differential.data());
+           tile.set_pass_pixels("BakeDifferential", 4, differential.data()) &&
+           (seed.empty() || tile.set_pass_pixels("BakeSeed", 1, seed.data()));
     return read;
   }
   void write_render_tile(const Tile &tile) override
   {
     written = tile.size == tile.full_size && tile.size.x == width && tile.size.y == height &&
               tile.get_pass_pixels("Combined", 4, pixels.data());
+  }
+
+  // Texel i samples triangle corner corners[i], as Blender bakes colour attributes: exactly
+  // there, since the differentials stay zero, and with noise that is the same for every
+  // corner of a vertex. A texel of ~0 is left empty.
+  size_t place_corners(ccl::Mesh *mesh, std::span<const uint8_t> corners)
+  {
+    require(corners.size() % 4 == 0 && corners.size() / 4 <= covered.size(),
+            "invalid bake corner list");
+    seed.assign(covered.size(), 0.f);
+    const auto &vertices = mesh->get_triangles();
+    size_t count = 0;
+    for (size_t i = 0; i < corners.size() / 4; ++i) {
+      uint32_t corner;
+      std::memcpy(&corner, corners.data() + 4 * i, 4);
+      if (corner == ~0u)
+        continue;
+      require(corner < vertices.size(), "bake corner out of range");
+      primitive[3 * i] = corner % 3 == 0;
+      primitive[3 * i + 1] = corner % 3 == 1;
+      primitive[3 * i + 2] = std::bit_cast<float>(corner / 3);
+      seed[i] = std::bit_cast<float>(vertices[corner]);
+      covered[i] = 1;
+      ++count;
+    }
+    return count;
   }
 
   size_t rasterize(ccl::Mesh *mesh)
@@ -189,7 +220,7 @@ struct Atlas : OutputDriver {
 
 size_t bake(Session &session, SessionParams params, Object *target, const Settings &job,
             const std::string &type, const std::string &pass_filter, int margin,
-            const std::string &exr, const std::string &png)
+            const std::string &exr, const std::string &png, std::span<const uint8_t> corners)
 {
   auto &scene = *session.scene;
   require(scene.need_motion() == Scene::MOTION_NONE, "baking requires a still snapshot");
@@ -228,10 +259,16 @@ size_t bake(Session &session, SessionParams params, Object *target, const Settin
   check_gpu_work(gpu_work_states(*session.device), job.width, job.height, job.samples);
   auto driver = std::make_unique<Atlas>(job.width, job.height);
   auto *atlas = driver.get();
-  auto count = atlas->rasterize(static_cast<ccl::Mesh *>(target->get_geometry()));
-  require(count, "bake wrote 0 texels: no UV triangle covers a texel center");
+  auto *mesh = static_cast<ccl::Mesh *>(target->get_geometry());
+  auto count = corners.empty() ? atlas->rasterize(mesh) : atlas->place_corners(mesh, corners);
+  require(count, corners.empty() ? "bake wrote 0 texels: no UV triangle covers a texel center" :
+                                   "bake wrote 0 texels: no face corners");
   target->set_is_bake_target(true);
   scene.bake_manager->set_baking(&scene, true);
+  scene.bake_manager->set_use_seed(!corners.empty());
+  // Neighbouring texels are unrelated corners, which blue noise would not suit.
+  if (!corners.empty())
+    scene.integrator->set_sampling_pattern(SAMPLING_PATTERN_TABULATED_SOBOL);
   scene.background->set_transparent(true);
   scene.film->set_use_approximate_shadow_catcher(true);
   // configure() creates Combined before the session is reset.
@@ -250,9 +287,19 @@ size_t bake(Session &session, SessionParams params, Object *target, const Settin
     scene.integrator->set_use_transmission(true);
     scene.integrator->set_use_emission(true);
   }
-  if (type == "DIFFUSE") {
-    scene.integrator->set_use_glossy(false);
-    scene.integrator->set_use_transmission(false);
+  // As Blender's bake_setup_pass: a light component leaves the others out, and its pass is the
+  // part of the light the filter keeps, or the colour alone.
+  const std::map<std::string, std::array<PassType, 3>> parts{
+      {"DIFFUSE", {PASS_DIFFUSE_DIRECT, PASS_DIFFUSE_INDIRECT, PASS_DIFFUSE_COLOR}},
+      {"GLOSSY", {PASS_GLOSSY_DIRECT, PASS_GLOSSY_INDIRECT, PASS_GLOSSY_COLOR}},
+      {"TRANSMISSION",
+       {PASS_TRANSMISSION_DIRECT, PASS_TRANSMISSION_INDIRECT, PASS_TRANSMISSION_COLOR}}};
+  if (const auto part = parts.find(type); part != parts.end()) {
+    scene.integrator->set_use_diffuse(type == "DIFFUSE");
+    scene.integrator->set_use_glossy(type == "GLOSSY");
+    scene.integrator->set_use_transmission(type == "TRANSMISSION");
+    if (filtered && !(filter_direct && filter_indirect))
+      pass->set_type(part->second[filter_direct ? 0 : filter_indirect ? 1 : 2]);
   }
   params.samples = job.samples;
   BufferParams buffer;

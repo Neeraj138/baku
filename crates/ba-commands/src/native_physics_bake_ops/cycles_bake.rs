@@ -10,6 +10,7 @@ use super::{Host, NativeContext, invalid, scene, state};
 use ba_blend::mesh::Mesh as BlendMesh;
 use ba_core::dom::NativeEngine;
 use ba_core::dom::eval::EvaluatedMesh;
+use ba_core::dom::media::ImagePixels;
 use ba_protocol::{CommandError, ErrorCode};
 use ba_scene_graph::shader::{Link, MaterialGraph, Node, Value as ShaderValue};
 use ba_scene_graph::{Affine, Id, NULL, Scene, Snapshot, wire};
@@ -990,6 +991,26 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
             render_attribute = Some((render_uv.clone(), uvs));
         }
     }
+    finish_export(
+        scene,
+        evaluated.entity,
+        geometry,
+        generated,
+        render_attribute,
+        request,
+    )
+}
+
+/// Set `scene` up for the request and encode it. `render_attribute` is the UV map the
+/// target's materials read, when its own UVs are only the atlas.
+fn finish_export(
+    mut scene: Scene,
+    entity: Id,
+    geometry: Id,
+    generated: bool,
+    render_attribute: Option<(String, Vec<[f32; 2]>)>,
+    request: &Request,
+) -> Result<Export, CommandError> {
     scene.render.width = request.width;
     scene.render.height = request.height;
     scene.render.samples = request.samples;
@@ -997,17 +1018,92 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     project(&mut scene, geometry);
     if let Some((render_uv, uvs)) = &render_attribute {
         let label = format!(".cycles.uv.{render_uv}");
-        emit_uv_attribute(&mut scene, geometry, object, &label, uvs)?;
+        emit_uv_attribute(&mut scene, geometry, &request.object, &label, uvs)?;
     }
-    let snapshot = scene
-        .build()
-        .map_err(|error| failed("Encoding the scene for the worker", &error))?;
+    let snapshot = scene.build().map_err(|error| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Encoding the scene for the worker: {error}"),
+        )
+    })?;
     Ok(Export {
         snapshot,
-        entity: evaluated.entity,
+        entity,
         generated,
     })
 }
+
+/// The scene for a bake with one texel per authored face corner of the target, and for each
+/// the corner the worker samples: three times the triangle plus the corner in it, or `u32::MAX`
+/// for a corner no triangle uses. As in Blender the first triangle that uses a corner bakes
+/// it. Sets the size of the request to hold them.
+fn export_corners(
+    engine: &NativeEngine,
+    request: &mut Request,
+) -> Result<(Export, Vec<u32>), CommandError> {
+    let object = request.object.clone();
+    let failed = |error| scene::shim(&format!("reading bake target '{object}'"), error);
+    let handle = scene::object(engine, &object)?;
+    let authored = engine.mesh_read(handle).map_err(failed)?;
+    let default_name = engine
+        .ptr(handle, "data")
+        .map_err(failed)?
+        .and_then(|data| engine.value(data).ok())
+        .map(|mesh| mesh.string("default_uv_map_attribute").to_owned())
+        .unwrap_or_default();
+    let evaluated = engine
+        .evaluated_mesh_named(&object)
+        .map_err(|error| scene::shim(&format!("evaluating bake target '{object}'"), error))?;
+    if evaluated.triangles.is_empty() {
+        return Err(state(
+            format!("object '{object}' has no faces to bake"),
+            "Give the bake target at least one face.",
+        ));
+    }
+    let triangles = authored_corners(&authored, &evaluated).ok_or_else(|| {
+        state(
+            format!(
+                "the modifiers of object '{object}' change its faces, so its face corners cannot be baked"
+            ),
+            "Apply the modifiers that change the faces, then bake again.",
+        )
+    })?;
+    let mut samples = vec![u32::MAX; authored.corner_verts.len()];
+    for (index, &corner) in triangles.as_flattened().iter().enumerate() {
+        if samples[corner] == u32::MAX {
+            samples[corner] = index as u32;
+        }
+    }
+    let side = (samples.len() as f64).sqrt().ceil() as u32;
+    (request.width, request.height) = (side, side);
+
+    let mut scene = ba_core::scene::rebuild(&engine.snapshot()).map_err(|error| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Reading the evaluated scene: {error:#}"),
+        )
+    })?;
+    let entity = evaluated.entity;
+    let mut geometry = evaluated.geometry;
+    // The evaluated mesh carries the active UV map; renders use the default one.
+    let carried = carried_uv_name(&authored);
+    if authored.uv_map(&default_name).is_some() && carried.as_ref() != Some(&default_name) {
+        let uv = layer_triangle_uvs(
+            &object,
+            &authored,
+            &evaluated,
+            &default_name,
+            carried.as_deref(),
+        )?;
+        geometry = ensure_private_geometry(&mut scene, entity, geometry);
+        if let Some(mesh) = scene.meshes.get_mut(&geometry) {
+            mesh.uv = uv;
+        }
+    }
+    let export = finish_export(scene, entity, geometry, false, None, request)?;
+    Ok((export, samples))
+}
+
 /// Write `snapshot` as the worker reads it: the descriptor to `bsg`, and every slab, padded
 /// to 64 bytes, to `arena`.
 fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), String> {
@@ -1346,11 +1442,22 @@ fn publish(host: &dyn Host, image: &Path, path: &Path) -> Result<(), String> {
     staging.publish(std::slice::from_ref(&path.to_path_buf()))
 }
 
-/// bake: bake one map of a mesh object's material into an image, in its UV space.
-pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let request = parse(&*ctx.host, params)?;
-    let binary = find_worker(&*ctx.host)?;
-    let exported = export(ctx.engine, &request)?;
+/// An image the worker baked, checked, in a scratch folder of its own.
+struct Baked {
+    output: PathBuf,
+    texels: u64,
+    bytes: u64,
+    _lease: tempfile::TempDir,
+}
+
+/// Bake `exported` with the worker `binary`: its UV map, or the face corners `corners` lists.
+fn bake_export(
+    ctx: &mut NativeContext<'_>,
+    request: &Request,
+    binary: &Path,
+    exported: &Export,
+    corners: Option<&[u32]>,
+) -> Result<Baked, CommandError> {
     let on_gpu = request.device != "CPU";
     if on_gpu && !ctx.host.gpu_enabled() {
         return Err(state(
@@ -1380,6 +1487,11 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         lease.path().join("scene.bin"),
     );
     write_scene(&exported.snapshot, &bsg, &arena).map_err(|error| unstaged(&error))?;
+    let list = lease.path().join("corners.bin");
+    if let Some(corners) = corners {
+        let bytes: Vec<u8> = corners.iter().flat_map(|c| c.to_le_bytes()).collect();
+        std::fs::write(&list, bytes).map_err(|error| unstaged(&error))?;
+    }
     let scratch = lease.path().join("tmp");
     std::fs::create_dir(&scratch).map_err(|error| unstaged(&error))?;
     // The worker tells the format from a lower-case extension.
@@ -1395,8 +1507,13 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         } else {
             None
         };
-        let args = arguments(&request, exported.entity, &bsg, &arena, &output);
-        run_worker(&*ctx.host, worker_command(&binary, &args, &scratch))?
+        let mut args = arguments(request, exported.entity, &bsg, &arena, &output);
+        if corners.is_some() {
+            // The image and its option stay last.
+            let at = args.len() - 2;
+            args.splice(at..at, ["--bake-corners".into(), list.into()]);
+        }
+        run_worker(&*ctx.host, worker_command(binary, &args, &scratch))?
     };
     let worker_error = |message: &str| {
         CommandError::new(
@@ -1409,13 +1526,52 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
     if covered == 0 {
         return Err(worker_error("bake wrote 0 texels"));
     }
-    check_image(&output, &request).map_err(|error| worker_error(&error))?;
+    check_image(&output, request).map_err(|error| worker_error(&error))?;
     let bytes = std::fs::metadata(&output)
         .map_err(|error| worker_error(&error.to_string()))?
         .len();
+    Ok(Baked {
+        output,
+        texels: covered,
+        bytes,
+        _lease: lease,
+    })
+}
+
+/// Bake one map of a mesh object at its face corners: the linear RGBA of each authored
+/// corner, transparent black for a corner no triangle uses. `params` are those of `handle`;
+/// the image they name is not written.
+pub(crate) fn bake_corners(
+    ctx: &mut NativeContext<'_>,
+    params: &Value,
+) -> Result<Vec<[f32; 4]>, CommandError> {
+    let mut request = parse(&*ctx.host, params)?;
+    // Colours are read back as floats, and corners have no margin.
+    (request.exr, request.margin) = (true, 0);
+    let (exported, corners) = export_corners(ctx.engine, &mut request)?;
+    let binary = find_worker(&*ctx.host)?;
+    let baked = bake_export(ctx, &request, &binary, &exported, Some(&corners))?;
+    let unread = |error: &dyn std::fmt::Display| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not read the baked corners: {error}"),
+        )
+    };
+    let bytes = std::fs::read(&baked.output).map_err(|error| unread(&error))?;
+    let image = ImagePixels::from_encoded(&bytes).map_err(|error| unread(&error))?;
+    // One texel per corner from the bottom left, transparent black where nothing was baked.
+    Ok(image.rgba.as_chunks::<4>().0[..corners.len()].to_vec())
+}
+
+/// bake: bake one map of a mesh object's material into an image, in its UV space.
+pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let request = parse(&*ctx.host, params)?;
+    let binary = find_worker(&*ctx.host)?;
+    let exported = export(ctx.engine, &request)?;
+    let baked = bake_export(ctx, &request, &binary, &exported, None)?;
 
     ctx.host.before_write(&request.path)?;
-    let published = publish(&*ctx.host, &output, &request.path);
+    let published = publish(&*ctx.host, &baked.output, &request.path);
     // The host hears the end of the write whether or not it happened.
     ctx.host.after_write(&request.path);
     published.map_err(|error| {
@@ -1429,8 +1585,8 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         "path": request.path.to_string_lossy(),
         "object": request.object,
         "type": request.pass,
-        "texels": covered,
-        "bytes": bytes,
+        "texels": baked.texels,
+        "bytes": baked.bytes,
         "width": request.width,
         "height": request.height,
         "resolution": request.width.max(request.height),
@@ -2424,6 +2580,60 @@ mod tests {
         }
 
         #[test]
+        fn a_corner_bake_reads_back_the_texel_of_each_corner() {
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            // Every texel holds its own number, counted from the bottom left.
+            let numbered =
+                image::ImageBuffer::<image::Rgba<f32>, Vec<f32>>::from_fn(5, 5, |x, y| {
+                    image::Rgba([(x + 5 * (4 - y)) as f32, 0.25, 0., 1.])
+                });
+            numbered.save(base.join("answer.exr")).unwrap();
+            let worker = answering(
+                &base,
+                &base.join("answer.exr"),
+                &format!(
+                    "while [ $# -gt 1 ]; do [ \"$1\" = --bake-corners ] && cp \"$2\" '{}/list'; shift; done\n\
+                     echo '{{\"texels\":24}}'",
+                    base.display()
+                ),
+            );
+            let mut engine = testing::factory();
+            let mut req = request(&base, json!({"object": "Cube", "path": "x.exr"}));
+            let (_, samples) = export_corners(&engine, &mut req).unwrap();
+            let before = engine.exact_save().to_vec();
+            let mut host = TestHost::new(&base, Some(worker));
+            let mut hooks = GpuHooks::default();
+            let colors = bake_corners(
+                &mut NativeContext {
+                    engine: &mut engine,
+                    host: &mut host,
+                    hooks: &mut hooks,
+                },
+                &json!({"object": "Cube", "path": "x.exr", "type": "DIFFUSE", "margin": 4, "device": "CPU"}),
+            )
+            .unwrap();
+            assert_eq!(colors.len(), 24);
+            for (corner, color) in colors.iter().enumerate() {
+                assert_eq!(*color, [corner as f32, 0.25, 0., 1.]);
+            }
+            let list = std::fs::read(base.join("list")).unwrap();
+            let sent: Vec<u32> = list
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| u32::from_le_bytes(*bytes))
+                .collect();
+            assert_eq!(sent, samples);
+            let argv = std::fs::read_to_string(base.join("argv")).unwrap();
+            assert!(argv.contains("--bake-margin\n0\n"), "{argv}");
+            // Neither the image nor the document is written.
+            assert!(!base.join("x.exr").exists());
+            assert!(host.events.is_empty());
+            assert_eq!(engine.exact_save(), before);
+        }
+
+        #[test]
         fn a_float_bake_on_a_gpu_device_takes_a_slot_and_generates_an_atlas() {
             let root = tempfile::tempdir().unwrap();
             let base = std::fs::canonicalize(root.path()).unwrap();
@@ -2771,6 +2981,56 @@ mod tests {
         assert_eq!(result["uv"], "generated");
         assert!(result["texels"].as_u64().unwrap() > 0);
         assert_eq!(listing(&base), ["ao.exr", "bare.png", "combined.png"]);
+    }
+
+    #[test]
+    fn a_corner_bake_samples_every_authored_corner_once() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = testing::factory();
+        let before = engine.exact_save().to_vec();
+        let mut req = request(
+            root.path(),
+            json!({"object": "Cube", "path": "corners.exr", "samples": 2}),
+        );
+        let (exported, samples) = export_corners(&engine, &mut req).unwrap();
+        // 24 corners need 5x5 texels.
+        assert_eq!((req.width, req.height, samples.len()), (5, 5, 24));
+        let cube = engine.evaluated_mesh_named("Cube").unwrap();
+        let object = engine.find(Kind::Object, "Cube").unwrap();
+        let authored = engine.mesh_read(object).unwrap();
+        for (corner, &sample) in samples.iter().enumerate() {
+            let vertex = cube.triangles[sample as usize / 3][sample as usize % 3];
+            assert_eq!(vertex as i32, authored.corner_verts[corner]);
+            // Quads are two triangles, and the first one that has the corner bakes it.
+            assert_eq!(sample as usize / 6, corner / 4);
+        }
+        assert_eq!(samples.iter().filter(|&&s| s / 3 % 2 == 0).count(), 18);
+        // The target is exported as it renders.
+        let baked = ba_core::scene::rebuild(&exported.snapshot).unwrap();
+        assert_eq!((baked.render.width, baked.render.height), (5, 5));
+        let target = &baked.meshes[&cube.geometry];
+        assert_eq!(target.uv, cube.uvs);
+        assert_eq!(target.indices, cube.triangles);
+        assert_eq!(engine.exact_save(), before);
+    }
+
+    #[test]
+    fn faces_changed_by_a_modifier_have_no_corners_to_bake() {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = testing::factory();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        engine.create_modifier(cube, "SUBSURF", "Smooth").unwrap();
+        let mut req = request(
+            root.path(),
+            json!({"object": "Cube", "path": "corners.exr"}),
+        );
+        let error = export_corners(&engine, &mut req).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(
+            error.message.contains("modifiers of object 'Cube'"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

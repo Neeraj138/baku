@@ -326,6 +326,7 @@ int run(int argc, char **argv)
   --aovs beauty,alpha,normal,depth,albedo,emission,diffuse_direct,glossy_direct,transmittance,holdout
     [--transparent-film | --holdout-object HEX_ID] [--depth-bg 0..65504]
   --bake-object HEX_ID --bake-type TYPE [--bake-margin PX] [--bake-pass-filter CSV]
+    [--bake-corners FILE]
   --lease-object HEX_ID --lease JSON
 ba-cycles-worker --serve stdio [--device AUTO|GPU|CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn]
 ba-cycles-worker --dump-node-registry | --version [--features] | --features | --list-devices | -h | --help
@@ -349,7 +350,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     if (want_version)
       std::cout << "ba-cycles-worker BSG1 Cycles 5.3.0\n";
     if (want_features)
-      std::cout << "features=aovs,bake,serve,motion,hair,"
+      std::cout << "features=aovs,bake,bake_corners,serve,motion,hair,"
 #ifdef WITH_OPENVDB
                    "volume,"
 #endif
@@ -406,7 +407,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
                              arg == "--aovs" || arg == "--holdout-object" ||
                              arg == "--depth-bg" || arg == "--bake-object" ||
                              arg == "--bake-type" || arg == "--bake-margin" ||
-                             arg == "--bake-pass-filter" ||
+                             arg == "--bake-pass-filter" || arg == "--bake-corners" ||
                              arg == "--lease" || arg == "--lease-object"),
             "invalid worker arguments");
     require(options.emplace(arg, argv[++i]).second, "duplicate option");
@@ -421,7 +422,8 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   const bool leased = options.contains("--lease");
   require(baking == options.contains("--bake-type") &&
               (baking ||
-               (!options.contains("--bake-margin") && !options.contains("--bake-pass-filter"))) &&
+               (!options.contains("--bake-margin") && !options.contains("--bake-pass-filter") &&
+                !options.contains("--bake-corners"))) &&
               (!baking || (!leased && !validate && !denoise)),
           "expected --bake-object ID --bake-type TYPE [--bake-margin PX] without OIDN");
   require(leased == options.contains("--lease-object") && (!leased || !validate),
@@ -531,8 +533,14 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     auto *target = sync.target(options.at("--bake-object")).node;
     const std::string pass_filter =
         options.contains("--bake-pass-filter") ? options.at("--bake-pass-filter") : "";
+    std::vector<uint8_t> corners;
+    if (options.contains("--bake-corners")) {
+      require(!margin, "a corner bake has no margin");
+      corners = load(options.at("--bake-corners"));
+      require(!corners.empty(), "empty bake corner list");
+    }
     auto texels = bake(session, params, target, settings, options.at("--bake-type"),
-                      pass_filter, margin, exr, png);
+                      pass_filter, margin, exr, png, corners);
     std::cout << "{\"texels\":" << texels << "}\n";
     return 0;
   }

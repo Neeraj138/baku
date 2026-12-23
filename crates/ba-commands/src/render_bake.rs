@@ -10,7 +10,10 @@ use crate::native_script_ops::fs::{FileTracking, Jail};
 #[cfg(feature = "script")]
 use crate::native_script_ops::HostIoCall;
 use ba_core::dom::eval::EvaluatedMesh;
-use ba_core::dom::{Handle, Kind, NativeEngine, media::ImagePixels};
+use ba_core::dom::{
+    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
+    media::ImagePixels,
+};
 use ba_blend::mesh::Mesh as BlendMesh;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
@@ -193,6 +196,17 @@ fn scene_bool(engine: &NativeEngine, key: &str, default: bool) -> bool {
     scene_setting(engine, key)
         .and_then(|value| value.as_bool())
         .unwrap_or(default)
+}
+
+/// Whether the bake writes to the active colour attribute of each object: the operator's
+/// `target`, else the scene's.
+fn bakes_attributes(engine: &NativeEngine, op: Op, args: &Value) -> bool {
+    op == Op::Bake
+        && args
+            .get("target")
+            .cloned()
+            .or_else(|| scene_setting(engine, "target"))
+            .is_some_and(|target| target == "VERTEX_COLORS")
 }
 
 fn check_settings(engine: &NativeEngine, op: Op, args: &Value) -> Result<bool, CommandError> {
@@ -791,6 +805,9 @@ pub fn validate_op(
     args: &Value,
     overrides: &Value,
 ) -> Result<(), CommandError> {
+    if bakes_attributes(engine, Op::parse(op)?, args) {
+        return attribute_targets(engine, args, overrides).map(drop);
+    }
     build_plan(engine, op, args, overrides, true).map(drop)
 }
 
@@ -800,6 +817,328 @@ pub fn finished(raw: &Value) -> bool {
         && raw["status"]
             .as_array()
             .is_some_and(|s| s.iter().any(|v| v == "FINISHED"))
+}
+
+/// The active colour attribute of an object a bake writes to.
+struct AttributeTarget {
+    object: String,
+    handle: Handle,
+    name: String,
+    domain: MeshAttributeDomain,
+    ty: MeshAttributeType,
+}
+
+fn attribute_target(
+    engine: &NativeEngine,
+    object: String,
+    handle: Handle,
+) -> Result<AttributeTarget, CommandError> {
+    let shim = |error: ba_core::dom::ShimError| invalid(error.to_string());
+    let kind = engine.get_json(handle, "type").ok();
+    if kind.as_ref().and_then(Value::as_str) != Some("MESH") {
+        return Err(invalid(format!(
+            "colour attributes are only baked on mesh objects, and '{object}' is not one"
+        ))
+        .with_hint("Deselect it, or pass selected_objects."));
+    }
+    let active = engine
+        .ptr(handle, "data")
+        .map_err(shim)?
+        .and_then(|data| engine.value(data).ok())
+        .map(|mesh| mesh.string("active_color_attribute").to_owned())
+        .unwrap_or_default();
+    let found = engine
+        .mesh_attributes(handle)
+        .map_err(shim)?
+        .into_iter()
+        .find(|attribute| !active.is_empty() && attribute.name == active)
+        .and_then(|attribute| {
+            let domain = MeshAttributeDomain::from_name(attribute.domain)?;
+            let ty = MeshAttributeType::from_name(attribute.data_type)?;
+            (matches!(
+                domain,
+                MeshAttributeDomain::Point | MeshAttributeDomain::Corner
+            ) && matches!(
+                ty,
+                MeshAttributeType::FloatColor | MeshAttributeType::ByteColor
+            ))
+            .then_some((domain, ty))
+        });
+    let Some((domain, ty)) = found else {
+        return Err(invalid(format!(
+            "object '{object}' has no active colour attribute to bake to"
+        ))
+        .with_hint("Add one with mesh.color_attributes.new, or set color_attributes.active_color.")
+        .with_details(json!({"object": object})));
+    };
+    Ok(AttributeTarget {
+        object,
+        handle,
+        name: active,
+        domain,
+        ty,
+    })
+}
+
+/// The axis and sign each channel of a NORMAL bake holds, from the operator's arguments, else
+/// the scene. Only object space is baked: tangent space, Blender's default, belongs to a UV
+/// map rather than to the corners.
+fn normal_channels(engine: &NativeEngine, args: &Value) -> Result<[(usize, f32); 3], CommandError> {
+    let setting = |key: &str, default: &str| {
+        args.get(key)
+            .cloned()
+            .or_else(|| scene_setting(engine, key))
+            .and_then(|value| value.as_str().map(str::to_ascii_uppercase))
+            .unwrap_or_else(|| default.into())
+    };
+    let space = setting("normal_space", "TANGENT");
+    if space != "OBJECT" {
+        return Err(invalid(format!(
+            "normal_space {space} cannot be baked to a colour attribute"
+        ))
+        .with_hint("Pass normal_space: 'OBJECT'."));
+    }
+    let mut channels = [(0, 1.); 3];
+    for (channel, (key, default)) in channels.iter_mut().zip([
+        ("normal_r", "POS_X"),
+        ("normal_g", "POS_Y"),
+        ("normal_b", "POS_Z"),
+    ]) {
+        let axis = setting(key, default);
+        *channel = match axis.as_str() {
+            "POS_X" => (0, 1.),
+            "POS_Y" => (1, 1.),
+            "POS_Z" => (2, 1.),
+            "NEG_X" => (0, -1.),
+            "NEG_Y" => (1, -1.),
+            "NEG_Z" => (2, -1.),
+            _ => return Err(invalid(format!("{key} '{axis}' is not an axis"))),
+        };
+    }
+    Ok(channels)
+}
+
+/// Turn world normals, stored as `n / 2 + 0.5`, into those of an object at `world`. Corners
+/// that were not baked have no alpha and stay as they are.
+fn object_normals(world: glam::Mat4, channels: [(usize, f32); 3], colors: &mut [[f32; 4]]) {
+    let to_object = glam::Mat3::from_mat4(world).inverse();
+    for color in colors.iter_mut().filter(|color| color[3] > 0.) {
+        let normal = glam::Vec3::new(color[0], color[1], color[2]) * 2. - 1.;
+        let normal = (to_object * normal).normalize_or_zero();
+        for (value, (axis, sign)) in color.iter_mut().zip(channels) {
+            *value = normal[axis] * sign * 0.5 + 0.5;
+        }
+    }
+}
+
+fn attribute_targets(
+    engine: &NativeEngine,
+    args: &Value,
+    overrides: &Value,
+) -> Result<Vec<AttributeTarget>, CommandError> {
+    let selected_to_active = args
+        .get("use_selected_to_active")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| scene_bool(engine, "use_selected_to_active", false));
+    if selected_to_active {
+        return Err(
+            invalid("target VERTEX_COLORS does not support use_selected_to_active").with_hint(
+                "Bake each object to its own attribute, or bake selected to active into an image.",
+            ),
+        );
+    }
+    if bake_pass(engine, args) == "NORMAL" {
+        normal_channels(engine, args)?;
+    }
+    let objects = baked_objects(engine, false, overrides)?;
+    if objects.is_empty() {
+        return Err(invalid("no object is selected to bake").with_hint("Select a mesh object."));
+    }
+    objects
+        .into_iter()
+        .map(|(object, handle)| attribute_target(engine, object, handle))
+        .collect()
+}
+
+/// The mean colour of the corners at each point, as Blender bakes to the point domain. A
+/// point no face uses gets transparent black.
+fn point_colors(corner_verts: &[i32], corners: &[[f32; 4]], points: usize) -> Vec<[f32; 4]> {
+    let mut sums = vec![([0f32; 4], 0u32); points];
+    for (&vertex, color) in corner_verts.iter().zip(corners) {
+        if let Some((sum, count)) = usize::try_from(vertex).ok().and_then(|v| sums.get_mut(v)) {
+            for (sum, value) in sum.iter_mut().zip(color) {
+                *sum += value;
+            }
+            *count += 1;
+        }
+    }
+    sums.into_iter()
+        .map(|(sum, count)| sum.map(|value| value / count.max(1) as f32))
+        .collect()
+}
+
+fn bake_attributes(
+    engine: &mut NativeEngine,
+    targets: &[AttributeTarget],
+    args: &Value,
+) -> Result<Value, CommandError> {
+    let lease = tempfile::Builder::new()
+        .prefix("ba-bake-script-")
+        .tempdir()
+        .map_err(invalid)?;
+    let mut host = TempHost {
+        root: lease.path().to_path_buf(),
+    };
+    let pass = bake_pass(engine, args);
+    let normals = (pass == "NORMAL")
+        .then(|| normal_channels(engine, args))
+        .transpose()?;
+    // Every object is baked before the first attribute changes: a bake that fails leaves
+    // all of them, and none sees the result of another.
+    let mut baked = Vec::with_capacity(targets.len());
+    for target in targets {
+        let params = bake_params(engine, args, &target.object, &lease.path().join("bake.exr"));
+        let mut hooks = native_physics_bake_ops::GpuHooks::default();
+        let mut ctx = NativeContext {
+            engine: &mut *engine,
+            host: &mut host,
+            hooks: &mut hooks,
+        };
+        let mut corners =
+            native_physics_bake_ops::cycles_bake::bake_corners(&mut ctx, &Value::Object(params))?;
+        if let Some(channels) = normals {
+            let world = native_physics_bake_ops::scene::world_matrix(engine, target.handle)?;
+            // Rows to columns.
+            let world = glam::DMat4::from_cols_array_2d(&world)
+                .transpose()
+                .as_mat4();
+            object_normals(world, channels, &mut corners);
+        }
+        baked.push(match target.domain {
+            MeshAttributeDomain::Point => {
+                let mesh = engine
+                    .mesh_read(target.handle)
+                    .map_err(|error| invalid(error.to_string()))?;
+                point_colors(&mesh.corner_verts, &corners, mesh.positions.len())
+            }
+            _ => corners,
+        });
+    }
+    let checkpoint = engine.checkpoint();
+    for (target, colors) in targets.iter().zip(&baked) {
+        let floats: &[f32] = colors.as_flattened();
+        // Byte colours are stored as sRGB, except for passes that are not colours.
+        let bytes: Vec<u8>;
+        let values = if target.ty == MeshAttributeType::ByteColor
+            && matches!(pass.as_str(), "NORMAL" | "UV")
+        {
+            bytes = floats
+                .iter()
+                .map(|value| (value.clamp(0., 1.) * 255. + 0.5) as u8)
+                .collect();
+            MeshAttributeValues::Bytes(&bytes)
+        } else {
+            MeshAttributeValues::Floats(floats)
+        };
+        if let Err(error) = engine.mesh_attribute_set(
+            target.handle,
+            &target.name,
+            target.domain,
+            target.ty,
+            values,
+        ) {
+            let _ = engine.restore(&checkpoint);
+            return Err(invalid(error));
+        }
+    }
+    Ok(json!({"status": "FINISHED"}))
+}
+
+fn bake_pass(engine: &NativeEngine, args: &Value) -> String {
+    args["type"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.bake_type")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "COMBINED".into())
+        .to_ascii_uppercase()
+}
+
+/// The parameters every bake of `object` through the worker takes from the scene and the
+/// operator.
+fn bake_params(
+    engine: &NativeEngine,
+    args: &Value,
+    object: &str,
+    output: &Path,
+) -> Map<String, Value> {
+    let pass_filter = match args.get("pass_filter") {
+        Some(val) if !val.is_null() => Some(val.clone()),
+        _ => {
+            let direct = scene_bool(engine, "use_pass_direct", true);
+            let indirect = scene_bool(engine, "use_pass_indirect", true);
+            let color = scene_bool(engine, "use_pass_color", true);
+            if !direct || !indirect || !color {
+                let mut tokens = Vec::new();
+                if direct {
+                    tokens.push(json!("DIRECT"));
+                }
+                if indirect {
+                    tokens.push(json!("INDIRECT"));
+                }
+                if color {
+                    tokens.push(json!("COLOR"));
+                }
+                Some(Value::Array(tokens))
+            } else {
+                None
+            }
+        }
+    };
+    let samples = args["samples"]
+        .as_u64()
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.samples")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_u64())
+        })
+        .unwrap_or(16)
+        .max(1);
+    let device = args["device"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.device")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .map(|d| d.to_ascii_uppercase())
+        .filter(|device| {
+            matches!(
+                device.as_str(),
+                "AUTO" | "GPU" | "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI"
+            )
+        })
+        .unwrap_or_else(|| "CPU".into());
+    let mut params = Map::new();
+    params.insert("object".into(), json!(object));
+    params.insert("path".into(), json!(output.to_string_lossy()));
+    params.insert("type".into(), json!(bake_pass(engine, args)));
+    params.insert("samples".into(), json!(samples));
+    params.insert("device".into(), json!(device));
+    if let Some(filter) = pass_filter {
+        params.insert("pass_filter".into(), filter);
+    }
+    params
 }
 
 struct TempHost {
@@ -946,41 +1285,6 @@ fn perform_bake(
         .get("use_clear")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| scene_bool(engine, "use_clear", true));
-    let pass = args["type"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| {
-            engine
-                .rna_get_json("scene.cycles.bake_type")
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|v| v.as_str().map(str::to_owned))
-        })
-        .unwrap_or_else(|| "COMBINED".into())
-        .to_ascii_uppercase();
-    let pass_filter = match args.get("pass_filter") {
-        Some(val) if !val.is_null() => Some(val.clone()),
-        _ => {
-            let direct = scene_bool(engine, "use_pass_direct", true);
-            let indirect = scene_bool(engine, "use_pass_indirect", true);
-            let color = scene_bool(engine, "use_pass_color", true);
-            if !direct || !indirect || !color {
-                let mut tokens = Vec::new();
-                if direct {
-                    tokens.push(json!("DIRECT"));
-                }
-                if indirect {
-                    tokens.push(json!("INDIRECT"));
-                }
-                if color {
-                    tokens.push(json!("COLOR"));
-                }
-                Some(Value::Array(tokens))
-            } else {
-                None
-            }
-        }
-    };
     let margin = args["margin"]
         .as_u64()
         .unwrap_or_else(|| {
@@ -988,53 +1292,16 @@ fn perform_bake(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(16)
         });
-    let samples = args["samples"]
-        .as_u64()
-        .or_else(|| {
-            engine
-                .rna_get_json("scene.cycles.samples")
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|v| v.as_u64())
-        })
-        .unwrap_or(16)
-        .max(1);
-    let device = args["device"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| {
-            engine
-                .rna_get_json("scene.cycles.device")
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|v| v.as_str().map(str::to_owned))
-        })
-        .map(|d| d.to_ascii_uppercase())
-        .filter(|device| {
-            matches!(
-                device.as_str(),
-                "AUTO" | "GPU" | "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI"
-            )
-        })
-        .unwrap_or_else(|| "CPU".into());
     let lease = tempfile::Builder::new()
         .prefix("ba-bake-script-")
         .tempdir()
         .map_err(invalid)?;
     let output = lease.path().join(if float_image { "bake.exr" } else { "bake.png" });
-    let mut params = Map::new();
-    params.insert("object".into(), json!(object));
-    params.insert("path".into(), json!(output.to_string_lossy()));
-    params.insert("type".into(), json!(pass));
+    let mut params = bake_params(engine, args, &object, &output);
     params.insert("resolution".into(), json!(width.max(height)));
     params.insert("width".into(), json!(width));
     params.insert("height".into(), json!(height));
-    params.insert("samples".into(), json!(samples));
     params.insert("margin".into(), json!(margin));
-    params.insert("device".into(), json!(device));
-    if let Some(filter) = pass_filter {
-        params.insert("pass_filter".into(), filter);
-    }
     let scene_uv_layer = scene_setting(engine, "uv_layer")
         .and_then(|v| v.as_str().map(str::to_owned))
         .filter(|s| !s.is_empty());
@@ -1160,6 +1427,10 @@ fn perform_bake(
 #[cfg(feature = "script")]
 fn host_bake(call: &mut HostIoCall<'_>, op: &str) -> Result<Value, CommandError> {
     let args = Value::Object(call.kwargs.clone());
+    if bakes_attributes(call.engine, Op::parse(op)?, &args) {
+        let targets = attribute_targets(call.engine, &args, &call.overrides)?;
+        return bake_attributes(call.engine, &targets, &args);
+    }
     let plan = build_plan(call.engine, op, &args, &call.overrides, true)?;
     let op = Op::parse(op)?;
     perform_bake(
@@ -1188,6 +1459,11 @@ pub fn execute(
     args: &Value,
     overrides: &Value,
 ) -> Result<Value, CommandError> {
+    if bakes_attributes(eng, Op::parse(op)?, args) {
+        let targets = attribute_targets(eng, args, overrides)?;
+        let result = bake_attributes(eng, &targets, args)?;
+        return Ok(succeeded(result));
+    }
     run(eng, op, args, overrides, true, None)
 }
 
@@ -1215,17 +1491,52 @@ pub(crate) fn run(
     if let Some(dir) = output {
         capture_matching(eng, dir, |name| plan.targets.contains_key(name))?;
     }
-    Ok(json!({
+    Ok(succeeded(result))
+}
+
+fn succeeded(result: Value) -> Value {
+    json!({
         "ok": true,
         "polled": true,
         "status": ["FINISHED"],
         "result": result,
-    }))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normals_are_turned_to_the_object_and_the_axes_asked_for() {
+        // The object's X axis points along the world's Y.
+        let world = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::splat(3.),
+            glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            glam::Vec3::splat(7.),
+        );
+        for (channels, expected) in [
+            ([(0, 1.), (1, 1.), (2, 1.)], [1., 0.5, 0.5, 1.]),
+            ([(2, 1.), (0, -1.), (0, 1.)], [0.5, 0., 1., 1.]),
+        ] {
+            let mut colors = [[0.5, 1., 0.5, 1.], [0.; 4]];
+            object_normals(world, channels, &mut colors);
+            for (value, expected) in colors[0].iter().zip(expected) {
+                assert!((value - expected).abs() < 1e-6, "{colors:?}");
+            }
+            // A corner that was not baked.
+            assert_eq!(colors[1], [0.; 4]);
+        }
+    }
+
+    #[test]
+    fn points_take_the_mean_of_their_corners() {
+        let corners = [[1., 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 4., 1.]];
+        assert_eq!(
+            point_colors(&[0, 2, 0], &corners, 4),
+            [[0.5, 0., 2., 1.], [0.; 4], [0., 1., 0., 1.], [0.; 4]]
+        );
+    }
 
     #[test]
     fn restore_baked_allows_empty_expectation_with_empty_index() {

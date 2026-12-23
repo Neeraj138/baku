@@ -34,6 +34,9 @@ mod audit_bpy_types;
 #[path = "audit_fit_blank_build.rs"]
 mod audit_fit_blank_build;
 #[cfg(feature = "script")]
+#[path = "bake_attribute_matches_stock.rs"]
+mod bake_attribute_matches_stock;
+#[cfg(feature = "script")]
 #[path = "bl_ops_b1.rs"]
 mod bl_ops_b1;
 #[cfg(feature = "script")]
