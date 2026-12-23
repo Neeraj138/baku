@@ -22,8 +22,6 @@ static PRELUDE: LazyLock<String> = LazyLock::new(|| {
         body,
         "const mathutils = __MU, {Vector,Matrix,Euler,Quaternion,Color} = __MU;",
         "Matrix.prototype.mul = Matrix.prototype.matmul;",
-        // A homogeneous 4x4 scale must not scale the implicit w coordinate.
-        "const __scale = Matrix.Scale; Matrix.Scale = (...args) => { const m=__scale(...args); if(m.n===4)m.m[15]=1; return m; };",
         // The CLI wraps session and export to intercept file effects. Retain
         // the pure modeling facets when it re-groups the native mesh API.
         "const __facets = new Map();",
