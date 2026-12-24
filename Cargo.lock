@@ -347,6 +347,7 @@ dependencies = [
  "image",
  "manifold-rust",
  "memmap2",
+ "rayon",
  "rustix",
  "serde",
  "serde_json",
