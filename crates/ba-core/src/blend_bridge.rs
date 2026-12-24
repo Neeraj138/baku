@@ -821,6 +821,7 @@ fn is_rebuilt_asset(data: &[u8]) -> bool {
     is_settings_asset(data)
         || is_material_asset(data)
         || data.starts_with(b"BAPHAR01")
+        || data.starts_with(b"BAPCLD01")
         || data.starts_with(b"BAORD001")
 }
 
@@ -2500,10 +2501,13 @@ fn lower_impl(
     let mut dupli_order: HashMap<u64, Vec<Id>> = HashMap::new();
     eval::particle_instances(
         blend,
+        dir,
         &mut scene,
         &key,
         &objects,
+        frame,
         &mut remaining,
+        &nodes_context,
         &mut dupli_order,
     )?;
     eval::nonmesh::render_instances_ordered(
@@ -2516,6 +2520,7 @@ fn lower_impl(
     )?;
     eval::particle_hair::stage(
         blend,
+        dir,
         &mut scene,
         &objects,
         namespace,
