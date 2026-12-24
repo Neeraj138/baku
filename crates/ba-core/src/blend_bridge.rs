@@ -2073,6 +2073,15 @@ fn lower_impl(
                     scene.render.camera = id;
                 }
             }
+            ObjectType::Mesh
+                if blend.get(o.data).is_some_and(|v| v.ty() == "Curves") =>
+            {
+                // `nonmesh::collect` omits empty or zero-radius Curves; surface
+                // malformed or overflowing Curves data-blocks loudly instead of
+                // dropping the object silently.
+                ba_blend::strands::try_render_proxy(blend, o.data)
+                    .with_context(|| format!("Object '{}': invalid Curves data", o.name))?;
+            }
             ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
                 light_objects.push((id, &lights[&o.data]));
             }
@@ -2143,6 +2152,7 @@ fn lower_impl(
         axes = cached.axes.clone();
     }
     surface::settings(blend, &mut scene, dir)?;
+    surface::shader_hair::stage_with_proxies(blend, &mut scene, &linked)?;
     apply_light_settings(blend, &mut scene, &|old| key(b"OB", old));
     let mut materials = std::mem::take(&mut scene.materials);
     surface::shader_attributes::stage_evaluated(
@@ -2543,7 +2553,7 @@ fn lower_impl(
         &mut warnings,
     )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
-    surface::shader_hair::stage_attributes(blend, &mut scene, &objects, &|old| key(b"OB", old));
+    surface::shader_hair::stage_attributes(blend, &mut scene, &objects, &|old| key(b"OB", old))?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
         let mut base_order = Vec::new();
         if let Some(sc) = source {
