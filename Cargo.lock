@@ -342,6 +342,7 @@ dependencies = [
  "ba-spec",
  "ba-ui-rpc",
  "blake3",
+ "exr",
  "getrandom 0.4.4",
  "glam",
  "image",
